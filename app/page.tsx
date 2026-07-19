@@ -18,6 +18,8 @@ import { createLocalStorageAdapter, createSimpleTitleAdapter } from "@assistant-
 import {
   AssistantRuntimeProvider,
   ThreadPrimitive,
+  useAui,
+  useAuiState,
   useLocalRuntime,
   useRemoteThreadListRuntime,
   useThreadRuntime,
@@ -37,6 +39,7 @@ import {
   Eye,
   EyeOff,
   FileText,
+  Globe2,
   GraduationCap,
   Lightbulb,
   Menu,
@@ -52,6 +55,7 @@ import {
 import { useEffect, useMemo, useRef, useState } from "react";
 
 type ProviderKind = "openai-chat" | "openai-responses" | "anthropic";
+type WebSearchProvider = "bing" | "tavily" | "searxng";
 
 type ChatMessage = {
   role: "system" | "user" | "assistant";
@@ -68,6 +72,18 @@ type ProviderConfig = {
   stream: boolean;
   anthropicVersion: string;
   headersJson: string;
+  webSearchProvider: WebSearchProvider;
+  webSearchBaseUrl: string;
+  webSearchApiKey: string;
+  webSearchMaxResults: number;
+};
+
+type WebSearchResult = {
+  id?: string;
+  title: string;
+  url: string;
+  snippet?: string;
+  provider?: string;
 };
 
 const SETTINGS_KEY = "study-assistant-ui:settings:v1";
@@ -85,6 +101,10 @@ const DEFAULT_SETTINGS: ProviderConfig = {
   stream: true,
   anthropicVersion: "2023-06-01",
   headersJson: "{}",
+  webSearchProvider: "bing",
+  webSearchBaseUrl: "",
+  webSearchApiKey: "",
+  webSearchMaxResults: 5,
 };
 
 function parseSettings(value: string | null): ProviderConfig {
@@ -113,6 +133,12 @@ const PROVIDER_LABELS: Record<ProviderKind, string> = {
   anthropic: "Anthropic",
 };
 
+const SEARCH_PROVIDER_DEFAULT_URLS: Record<WebSearchProvider, string> = {
+  bing: "",
+  tavily: "https://api.tavily.com",
+  searxng: "http://127.0.0.1:8080",
+};
+
 function normalizeProviderConfig(config: ProviderConfig) {
   return {
     provider: config.provider,
@@ -127,11 +153,34 @@ function normalizeProviderConfig(config: ProviderConfig) {
   };
 }
 
+function normalizeWebSearchConfig(config: ProviderConfig, query: string, enabled: boolean) {
+  return {
+    enabled,
+    provider: config.webSearchProvider,
+    baseUrl: config.webSearchBaseUrl.trim(),
+    apiKey: config.webSearchApiKey.trim(),
+    maxResults: Math.min(10, Math.max(1, Number(config.webSearchMaxResults) || 5)),
+    query: query.trim().slice(0, 500),
+  };
+}
+
 function extractText(message: ThreadMessage): string {
   const contentText = message.content
     .map((part) => {
       if (part.type === "text") return part.text;
       if (part.type === "reasoning") return part.text;
+      if (part.type === "source" && part.sourceType === "url") {
+        const metadata = part.providerMetadata as
+          | { webSearch?: { snippet?: string } }
+          | undefined;
+        return [
+          `[网页来源] ${part.title || part.url}`,
+          part.url,
+          metadata?.webSearch?.snippet,
+        ]
+          .filter(Boolean)
+          .join("\n");
+      }
       return "";
     })
     .join("\n")
@@ -149,6 +198,27 @@ function extractText(message: ThreadMessage): string {
     .join("\n\n");
 
   return [attachmentText, contentText].filter(Boolean).join("\n\n").trim();
+}
+
+function extractSearchQuery(message: ThreadMessage) {
+  const contentText = message.content
+    .map((part) => {
+      if (part.type === "text" || part.type === "reasoning") return part.text;
+      return "";
+    })
+    .join("\n")
+    .trim();
+  const quote = (message.metadata?.custom as { quote?: { text?: string } } | undefined)?.quote?.text
+    ?.trim();
+
+  if (contentText || quote) return [contentText, quote].filter(Boolean).join("\n\n");
+
+  return (message.attachments ?? [])
+    .flatMap((attachment) => attachment.content ?? [])
+    .map((part) => (part.type === "text" ? part.text : ""))
+    .filter(Boolean)
+    .join("\n")
+    .trim();
 }
 
 function quotePrefix(message: ThreadMessage) {
@@ -169,7 +239,15 @@ function toApiMessages(messages: readonly ThreadMessage[]): ChatMessage[] {
     .filter((message) => message.content.length > 0 && ["system", "user", "assistant"].includes(message.role));
 }
 
-async function readAppSSE(response: Response, onDelta: (text: string) => void) {
+type AppStreamUpdate =
+  | { type: "delta"; text: string }
+  | { type: "search-started" }
+  | { type: "search-results"; results: WebSearchResult[] };
+
+async function readAppSSE(
+  response: Response,
+  onUpdate: (update: AppStreamUpdate) => void,
+) {
   if (!response.ok) {
     const errorText = await response.text().catch(() => "");
     throw new Error(errorText || `${response.status} ${response.statusText}`);
@@ -180,6 +258,27 @@ async function readAppSSE(response: Response, onDelta: (text: string) => void) {
   const decoder = new TextDecoder();
   let buffer = "";
 
+  const processFrame = (frame: string) => {
+    const event = frame.match(/^event:\s*(.+)$/m)?.[1]?.trim();
+    const data = frame
+      .split(/\r?\n/)
+      .filter((line) => line.startsWith("data:"))
+      .map((line) => line.slice(5).trimStart())
+      .join("\n");
+    if (!event || !data) return;
+    const json = JSON.parse(data);
+    if (event === "delta") {
+      onUpdate({ type: "delta", text: String(json.text ?? "") });
+    }
+    if (event === "search_started") {
+      onUpdate({ type: "search-started" });
+    }
+    if (event === "search_results" && Array.isArray(json.results)) {
+      onUpdate({ type: "search-results", results: json.results as WebSearchResult[] });
+    }
+    if (event === "error") throw new Error(String(json.message ?? "模型请求失败"));
+  };
+
   while (true) {
     const { done, value } = await reader.read();
     if (done) break;
@@ -189,17 +288,93 @@ async function readAppSSE(response: Response, onDelta: (text: string) => void) {
     buffer = frames.pop() ?? "";
 
     for (const frame of frames) {
-      const event = frame.match(/^event:\s*(.+)$/m)?.[1]?.trim();
-      const data = frame
-        .split(/\r?\n/)
-        .filter((line) => line.startsWith("data:"))
-        .map((line) => line.slice(5).trimStart())
-        .join("\n");
-      if (!event || !data) continue;
-      const json = JSON.parse(data);
-      if (event === "delta") onDelta(String(json.text ?? ""));
-      if (event === "error") throw new Error(String(json.message ?? "模型请求失败"));
+      processFrame(frame);
     }
+  }
+
+  buffer += decoder.decode();
+  if (buffer.trim()) processFrame(buffer);
+}
+
+async function* streamAppResponse(response: Response) {
+  let text = "";
+  let statusText = "";
+  let sources: WebSearchResult[] = [];
+  const pending: AppStreamUpdate[] = [];
+  let resolveNext: (() => void) | undefined;
+  let done = false;
+  let streamError: unknown;
+
+  readAppSSE(response, (update) => {
+    pending.push(update);
+    resolveNext?.();
+  })
+    .catch((error) => {
+      streamError = error;
+    })
+    .finally(() => {
+      done = true;
+      resolveNext?.();
+    });
+
+  while (!done || pending.length) {
+    if (!pending.length) {
+      await new Promise<void>((resolve) => (resolveNext = resolve));
+      resolveNext = undefined;
+    }
+
+    while (pending.length) {
+      const update = pending.shift();
+      if (!update) continue;
+      if (update.type === "delta") {
+        text += update.text;
+        statusText = "";
+      } else if (update.type === "search-started") {
+        statusText = "正在联网搜索…";
+      } else {
+        sources = update.results;
+        statusText = `已找到 ${sources.length} 个网页来源，正在整理回答…`;
+      }
+
+      const sourceParts = sources.map((source, index) => ({
+        type: "source" as const,
+        sourceType: "url" as const,
+        id: source.id || `web-search-${index + 1}`,
+        url: source.url,
+        title: `[${index + 1}] ${source.title}`,
+        providerMetadata: {
+          webSearch: {
+            provider: source.provider ?? "web",
+            snippet: source.snippet ?? "",
+          },
+        },
+      }));
+
+      yield {
+        content: [
+          ...(text || statusText
+            ? [{ type: "text" as const, text: text || statusText }]
+            : []),
+          ...(text ? sourceParts : []),
+        ],
+      };
+    }
+
+    if (streamError) throw streamError;
+  }
+
+  if (streamError) throw streamError;
+
+  if (!text && sources.length) {
+    yield {
+      content: sources.map((source, index) => ({
+        type: "source" as const,
+        sourceType: "url" as const,
+        id: source.id || `web-search-${index + 1}`,
+        url: source.url,
+        title: `[${index + 1}] ${source.title}`,
+      })),
+    };
   }
 }
 
@@ -252,45 +427,26 @@ function useStudyChatAdapter(settings: ProviderConfig): ChatModelAdapter {
       async *run(options: ChatModelRunOptions) {
         const messages = toApiMessages(options.messages);
         if (!messages.length) throw new Error("没有可发送给模型的消息");
+        const latestUserMessage = [...options.messages]
+          .reverse()
+          .find((message) => message.role === "user");
+        const search = normalizeWebSearchConfig(
+          settingsRef.current,
+          latestUserMessage ? extractSearchQuery(latestUserMessage) : "",
+          options.runConfig.custom?.webSearch === true,
+        );
 
         const response = await fetch("/api/chat", {
           method: "POST",
           headers: { "Content-Type": "application/json" },
-          body: JSON.stringify({ config: normalizeProviderConfig(settingsRef.current), messages }),
+          body: JSON.stringify({
+            config: normalizeProviderConfig(settingsRef.current),
+            messages,
+            search,
+          }),
           signal: options.abortSignal,
         });
-
-        let text = "";
-        const pending: string[] = [];
-        let resolveNext: (() => void) | undefined;
-        let done = false;
-        let streamError: unknown;
-
-        readAppSSE(response, (delta) => {
-          pending.push(delta);
-          resolveNext?.();
-        })
-          .catch((error) => {
-            streamError = error;
-          })
-          .finally(() => {
-            done = true;
-            resolveNext?.();
-          });
-
-        while (!done || pending.length) {
-          if (!pending.length) {
-            await new Promise<void>((resolve) => (resolveNext = resolve));
-            resolveNext = undefined;
-          }
-          while (pending.length) {
-            text += pending.shift();
-            yield { content: [{ type: "text", text }] };
-          }
-          if (streamError) throw streamError;
-        }
-
-        if (streamError) throw streamError;
+        yield* streamAppResponse(response);
       },
     }),
     [],
@@ -492,6 +648,40 @@ function formatThreadContext(messages: readonly ThreadMessage[]) {
     : context;
 }
 
+function WebSearchToggle() {
+  const api = useAui();
+  const runConfig = useAuiState((state) => state.composer.runConfig);
+  const isRunning = useAuiState((state) => state.thread.isRunning);
+  const enabled = runConfig.custom?.webSearch === true;
+
+  return (
+    <Button
+      type="button"
+      variant={enabled ? "secondary" : "ghost"}
+      size="sm"
+      aria-pressed={enabled}
+      aria-label={isRunning ? "当前回答生成中" : enabled ? "关闭联网搜索" : "开启联网搜索"}
+      title={isRunning ? "当前回答生成中，下次发送前可切换" : enabled ? "联网搜索已开启" : "联网搜索已关闭"}
+      disabled={isRunning}
+      className={enabled
+        ? "h-8 rounded-full bg-blue-50 px-2 text-blue-700 hover:bg-blue-100"
+        : "h-8 rounded-full px-2 text-slate-500 hover:bg-slate-100"}
+      onClick={() => {
+        api.composer().setRunConfig({
+          ...runConfig,
+          custom: {
+            ...runConfig.custom,
+            webSearch: !enabled,
+          },
+        });
+      }}
+    >
+      <Globe2 className="size-3.5" />
+      <span className="hidden text-xs sm:inline">联网</span>
+    </Button>
+  );
+}
+
 
 
 function useSideChatAdapter(settings: ProviderConfig, sideModel: string, contextText: string): ChatModelAdapter {
@@ -524,43 +714,21 @@ function useSideChatAdapter(settings: ProviderConfig, sideModel: string, context
           ...normalizeProviderConfig(settingsRef.current),
           model: sideModelRef.current.trim() || settingsRef.current.model,
         };
+        const latestUserMessage = [...options.messages]
+          .reverse()
+          .find((message) => message.role === "user");
+        const search = normalizeWebSearchConfig(
+          settingsRef.current,
+          latestUserMessage ? extractSearchQuery(latestUserMessage) : "",
+          options.runConfig.custom?.webSearch === true,
+        );
         const response = await fetch("/api/chat", {
           method: "POST",
           headers: { "Content-Type": "application/json" },
-          body: JSON.stringify({ config, messages }),
+          body: JSON.stringify({ config, messages, search }),
           signal: options.abortSignal,
         });
-
-        let text = "";
-        const pending: string[] = [];
-        let resolveNext: (() => void) | undefined;
-        let done = false;
-        let streamError: unknown;
-
-        readAppSSE(response, (delta) => {
-          pending.push(delta);
-          resolveNext?.();
-        })
-          .catch((error) => {
-            streamError = error;
-          })
-          .finally(() => {
-            done = true;
-            resolveNext?.();
-          });
-
-        while (!done || pending.length) {
-          if (!pending.length) {
-            await new Promise<void>((resolve) => (resolveNext = resolve));
-            resolveNext = undefined;
-          }
-          while (pending.length) {
-            text += pending.shift();
-            yield { content: [{ type: "text", text }] };
-          }
-          if (streamError) throw streamError;
-        }
-        if (streamError) throw streamError;
+        yield* streamAppResponse(response);
       },
     }),
     [],
@@ -729,6 +897,7 @@ function SideChat({ open, setOpen, selectedText, selectedContext, settings, onCl
           <Thread
             components={{ Welcome: SideWelcome }}
             enableSelectionToolbar={false}
+            composerExtras={<WebSearchToggle />}
             modelSelector={<SideComposerModelSelector />}
           />
         </AssistantRuntimeProvider>
@@ -762,6 +931,25 @@ function SettingsSidePanel({ open, setOpen, settings, setSettings }: {
       }
       if (!Number.isFinite(draft.maxTokens) || draft.maxTokens < 1) {
         throw new Error("Max tokens 必须大于 0");
+      }
+      if (!Number.isFinite(draft.webSearchMaxResults) || draft.webSearchMaxResults < 1 || draft.webSearchMaxResults > 10) {
+        throw new Error("搜索结果数量需要在 1 到 10 之间");
+      }
+      if (draft.webSearchProvider === "tavily" && !draft.webSearchApiKey.trim()) {
+        throw new Error("使用 Tavily 搜索时需要填写 API Key");
+      }
+      if (draft.webSearchProvider !== "bing") {
+        try {
+          const searchUrl = new URL(draft.webSearchBaseUrl.trim());
+          if (!["http:", "https:"].includes(searchUrl.protocol)) {
+            throw new Error("搜索服务地址只支持 HTTP 或 HTTPS");
+          }
+        } catch (error) {
+          if (error instanceof Error && error.message === "搜索服务地址只支持 HTTP 或 HTTPS") {
+            throw error;
+          }
+          throw new Error("请填写有效的搜索服务地址");
+        }
       }
       safeJsonHeaders(draft.headersJson);
       const normalized = {
@@ -881,6 +1069,88 @@ function SettingsSidePanel({ open, setOpen, settings, setSettings }: {
                 placeholder="gpt-4o-mini"
                 value={draft.model}
                 onChange={(e) => setDraft((prev) => ({ ...prev, model: e.target.value }))}
+              />
+            </label>
+          </div>
+        </section>
+
+        <section className="mt-7">
+          <div className="mb-3 text-xs font-semibold uppercase tracking-[0.12em] text-slate-400">联网搜索</div>
+          <div className="mb-4 rounded-xl border border-blue-100 bg-blue-50/60 px-3 py-2.5 text-xs leading-5 text-blue-800">
+            在输入框下方开启“联网”后，系统会先检索网页，再让当前模型结合来源回答。网页内容会作为不可信外部资料处理。
+          </div>
+
+          <div className="space-y-4">
+            <label className="settings-field">
+              <span>搜索服务</span>
+              <NativeSelect
+                className="settings-input"
+                value={draft.webSearchProvider}
+                onChange={(event) => {
+                  const provider = event.target.value as WebSearchProvider;
+                  setDraft((previous) => ({
+                    ...previous,
+                    webSearchProvider: provider,
+                    webSearchBaseUrl: SEARCH_PROVIDER_DEFAULT_URLS[provider],
+                  }));
+                }}
+              >
+                <option value="bing">Bing（免 API Key）</option>
+                <option value="tavily">Tavily</option>
+                <option value="searxng">SearXNG（自建）</option>
+              </NativeSelect>
+            </label>
+
+            {draft.webSearchProvider === "bing" && (
+              <p className="rounded-xl border border-slate-200/80 bg-slate-50/70 px-3 py-2.5 text-xs leading-5 text-slate-500">
+                默认使用 Bing RSS；不可用时自动回退到 DuckDuckGo，无需额外密钥。
+              </p>
+            )}
+
+            {draft.webSearchProvider !== "bing" && (
+              <label className="settings-field">
+                <span>{draft.webSearchProvider === "tavily" ? "Tavily API 地址" : "SearXNG 地址"}</span>
+                <Input
+                  className="settings-input"
+                  placeholder={SEARCH_PROVIDER_DEFAULT_URLS[draft.webSearchProvider]}
+                  value={draft.webSearchBaseUrl}
+                  onChange={(event) => setDraft((previous) => ({
+                    ...previous,
+                    webSearchBaseUrl: event.target.value,
+                  }))}
+                />
+              </label>
+            )}
+
+            {draft.webSearchProvider === "tavily" && (
+              <label className="settings-field">
+                <span>Tavily API Key</span>
+                <Input
+                  className="settings-input"
+                  type="password"
+                  autoComplete="off"
+                  placeholder="tvly-..."
+                  value={draft.webSearchApiKey}
+                  onChange={(event) => setDraft((previous) => ({
+                    ...previous,
+                    webSearchApiKey: event.target.value,
+                  }))}
+                />
+              </label>
+            )}
+
+            <label className="settings-field">
+              <span>最多引用结果</span>
+              <Input
+                className="settings-input"
+                type="number"
+                min="1"
+                max="10"
+                value={draft.webSearchMaxResults}
+                onChange={(event) => setDraft((previous) => ({
+                  ...previous,
+                  webSearchMaxResults: Number(event.target.value),
+                }))}
               />
             </label>
           </div>
@@ -1151,6 +1421,7 @@ function MainApp() {
             <Thread
               onAskSide={askInSide}
               components={{ Welcome: EmptyThread }}
+              composerExtras={<WebSearchToggle />}
               modelSelector={
                 <ModelSelector
                   models={mainModelOptions}

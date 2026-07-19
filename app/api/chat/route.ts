@@ -1,5 +1,11 @@
 import { NextRequest } from "next/server";
 
+import {
+  formatSearchContext,
+  searchWeb,
+  type WebSearchConfig,
+} from "@/lib/web-search";
+
 export const runtime = "nodejs";
 
 type ProviderKind = "openai-chat" | "openai-responses" | "anthropic";
@@ -24,6 +30,7 @@ type ProviderConfig = {
 type ChatRequest = {
   config: ProviderConfig;
   messages: ChatMessage[];
+  search?: WebSearchConfig;
 };
 
 const encoder = new TextEncoder();
@@ -90,37 +97,37 @@ async function readError(res: Response) {
   }
 }
 
-async function parseSSE(res: Response, onJson: (json: any) => void) {
-  if (!res.body) return;
-  const reader = res.body.getReader();
-  const decoder = new TextDecoder();
-  let buffer = "";
-
-  while (true) {
-    const { done, value } = await reader.read();
-    if (done) break;
-    buffer += decoder.decode(value, { stream: true });
-
-    const frames = buffer.split(/\r?\n\r?\n/);
-    buffer = frames.pop() ?? "";
-
-    for (const frame of frames) {
-      const dataLines = frame
-        .split(/\r?\n/)
-        .filter((line) => line.startsWith("data:"))
-        .map((line) => line.slice(5).trimStart());
-      if (!dataLines.length) continue;
-      const data = dataLines.join("\n").trim();
-      if (!data || data === "[DONE]") continue;
-      try {
-        onJson(JSON.parse(data));
-      } catch {
-        // Some local servers send keep-alives or plain text fragments; ignore malformed frames.
-      }
-    }
+function parseSSEFrame(frame: string) {
+  const dataLines = frame
+    .split(/\r?\n/)
+    .filter((line) => line.startsWith("data:"))
+    .map((line) => line.slice(5).trimStart());
+  if (!dataLines.length) return undefined;
+  const data = dataLines.join("\n").trim();
+  if (!data || data === "[DONE]") return undefined;
+  try {
+    return JSON.parse(data);
+  } catch {
+    // Some local servers send keep-alives or plain text fragments; ignore malformed frames.
+    return undefined;
   }
 }
 
+function providerStreamError(json: any) {
+  const error = json?.error ?? json?.response?.error;
+  if (error) {
+    if (typeof error === "string") return error;
+    if (typeof error?.message === "string") return error.message;
+    return JSON.stringify(error);
+  }
+  if (json?.type === "response.failed") return "模型响应失败";
+  if (json?.type === "response.incomplete") {
+    const reason = json?.response?.incomplete_details?.reason;
+    return reason ? `模型响应未完整完成：${reason}` : "模型响应未完整完成";
+  }
+  if (json?.type === "error") return String(json?.message ?? "模型流返回错误");
+  return "";
+}
 
 async function* iterateSSE(res: Response) {
   if (!res.body) return;
@@ -137,19 +144,20 @@ async function* iterateSSE(res: Response) {
     buffer = frames.pop() ?? "";
 
     for (const frame of frames) {
-      const dataLines = frame
-        .split(/\r?\n/)
-        .filter((line) => line.startsWith("data:"))
-        .map((line) => line.slice(5).trimStart());
-      if (!dataLines.length) continue;
-      const data = dataLines.join("\n").trim();
-      if (!data || data === "[DONE]") continue;
-      try {
-        yield JSON.parse(data);
-      } catch {
-        // Some local servers send keep-alives or plain text fragments; ignore malformed frames.
-      }
+      const json = parseSSEFrame(frame);
+      if (!json) continue;
+      const error = providerStreamError(json);
+      if (error) throw new Error(error);
+      yield json;
     }
+  }
+
+  buffer += decoder.decode();
+  const json = parseSSEFrame(buffer);
+  if (json) {
+    const error = providerStreamError(json);
+    if (error) throw new Error(error);
+    yield json;
   }
 }
 
@@ -187,9 +195,10 @@ function extractResponseText(json: any) {
 
 async function* callOpenAIChat(config: ProviderConfig, messages: ChatMessage[], signal: AbortSignal) {
   const base = normalizeBaseUrl(config.baseUrl, "https://api.openai.com/v1");
+  const { system, chat } = splitSystem(messages);
   const body = {
     model: config.model,
-    messages,
+    messages: system ? [{ role: "system" as const, content: system }, ...chat] : chat,
     temperature: config.temperature,
     max_tokens: config.maxTokens,
     stream: config.stream !== false,
@@ -299,7 +308,61 @@ export async function POST(req: NextRequest) {
   const stream = new ReadableStream({
     async start(controller) {
       try {
-        for await (const text of callProvider(payload.config, payload.messages, req.signal)) {
+        let messages = payload.messages;
+
+        if (payload.search?.enabled === true) {
+          const query =
+            payload.search.query?.trim() ||
+            [...payload.messages]
+              .reverse()
+              .find((message) => message.role === "user")
+              ?.content.trim() ||
+            "";
+
+          if (!query) {
+            throw new Error("网页搜索失败：缺少可用的搜索关键词");
+          }
+
+          controller.enqueue(
+            sse("search_started", {
+              query,
+              provider: payload.search.provider,
+            }),
+          );
+
+          let results: Awaited<ReturnType<typeof searchWeb>>;
+          try {
+            results = await searchWeb(query, payload.search, req.signal);
+          } catch (error) {
+            const message = error instanceof Error ? error.message : String(error);
+            throw new Error(`网页搜索失败：${message}`);
+          }
+
+          if (results.length === 0) {
+            throw new Error("网页搜索失败：没有找到可用结果，请更换关键词或搜索服务");
+          }
+
+          controller.enqueue(
+            sse("search_results", {
+              query,
+              results: results.map((result, index) => ({
+                ...result,
+                id: result.url || `search-result-${index + 1}`,
+                source: result.provider,
+              })),
+            }),
+          );
+
+          const searchContext = formatSearchContext(results);
+          if (searchContext) {
+            messages = [
+              { role: "system", content: searchContext },
+              ...payload.messages,
+            ];
+          }
+        }
+
+        for await (const text of callProvider(payload.config, messages, req.signal)) {
           if (text) controller.enqueue(sse("delta", { text }));
         }
         controller.enqueue(sse("done", {}));

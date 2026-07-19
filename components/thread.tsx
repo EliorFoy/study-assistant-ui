@@ -38,6 +38,7 @@ import {
   SelectionToolbarPrimitive,
   SuggestionPrimitive,
   ThreadPrimitive,
+  type SourceMessagePart,
   type ToolCallMessagePartComponent,
   useAuiState,
 } from "@assistant-ui/react";
@@ -49,12 +50,14 @@ import {
   ChevronRightIcon,
   CopyIcon,
   DownloadIcon,
+  ExternalLinkIcon,
   MessageSquarePlusIcon,
   MicIcon,
   MoreHorizontalIcon,
   PanelRightOpenIcon,
   PencilIcon,
   RefreshCwIcon,
+  SearchIcon,
   SparklesIcon,
   SquareIcon,
   XIcon,
@@ -93,6 +96,7 @@ export type ThreadComponents = {
 
 type ThreadContextValue = ThreadComponents & {
   onAskSide?: (text: string) => void;
+  composerExtras?: ReactNode;
   modelSelector?: ReactNode;
 };
 
@@ -100,6 +104,7 @@ export type ThreadProps = {
   components?: ThreadComponents | undefined;
   onAskSide?: (text: string) => void;
   enableSelectionToolbar?: boolean;
+  composerExtras?: ReactNode;
   modelSelector?: ReactNode;
 };
 
@@ -114,11 +119,11 @@ const isNewChatView = (s: AssistantState) =>
   s.thread.messages.length === 0 &&
   (!s.thread.isLoading || s.threads.isLoading);
 
-export const Thread: FC<ThreadProps> = ({ components = EMPTY_COMPONENTS, onAskSide, enableSelectionToolbar = true, modelSelector }) => {
+export const Thread: FC<ThreadProps> = ({ components = EMPTY_COMPONENTS, onAskSide, enableSelectionToolbar = true, composerExtras, modelSelector }) => {
   const isEmpty = useAuiState(isNewChatView);
 
   return (
-    <ThreadComponentsContext.Provider value={{ ...components, onAskSide, modelSelector }}>
+    <ThreadComponentsContext.Provider value={{ ...components, onAskSide, composerExtras, modelSelector }}>
       <ThreadRoot isEmpty={isEmpty} enableSelectionToolbar={enableSelectionToolbar} />
     </ThreadComponentsContext.Provider>
   );
@@ -341,12 +346,13 @@ const Composer: FC = () => {
 };
 
 const ComposerAction: FC = () => {
-  const { modelSelector } = useContext(ThreadComponentsContext);
+  const { composerExtras, modelSelector } = useContext(ThreadComponentsContext);
 
   return (
     <div className="aui-composer-action-wrapper relative flex items-center justify-between">
       <ComposerAddAttachment />
       <div className="flex min-w-0 items-center gap-1.5">
+        {composerExtras && <div className="flex min-w-0 items-center">{composerExtras}</div>}
         {modelSelector && <div className="me-1 flex min-w-0 items-center">{modelSelector}</div>}
         <AuiIf condition={(s) => s.thread.capabilities.dictation}>
           <AuiIf condition={(s) => s.composer.dictation == null}>
@@ -374,6 +380,32 @@ const MessageError: FC = () => {
         <ErrorPrimitive.Message className="aui-message-error-message line-clamp-2" />
       </ErrorPrimitive.Root>
     </MessagePrimitive.Error>
+  );
+};
+
+type UrlSource = Extract<SourceMessagePart, { sourceType: "url" }>;
+
+const SearchSource: FC<{ source: UrlSource }> = ({ source }) => {
+  let hostname = "网页来源";
+  try {
+    hostname = new URL(source.url).hostname.replace(/^www\./, "");
+  } catch {
+    // Keep the fallback label for malformed third-party source URLs.
+  }
+
+  return (
+    <a
+      data-slot="aui_search-source"
+      href={source.url}
+      target="_blank"
+      rel="noreferrer noopener"
+      className="mb-1.5 flex w-fit max-w-full items-center gap-2 rounded-xl border border-slate-200/80 bg-slate-50/80 px-2.5 py-1.5 text-xs text-slate-600 transition-colors hover:border-blue-200 hover:bg-blue-50 hover:text-blue-700"
+    >
+      <SearchIcon className="size-3.5 shrink-0" />
+      <span className="min-w-0 truncate">{source.title || hostname}</span>
+      <span className="hidden shrink-0 text-[10px] text-slate-400 sm:inline">{hostname}</span>
+      <ExternalLinkIcon className="size-3 shrink-0" />
+    </a>
   );
 };
 
@@ -407,12 +439,22 @@ const AssistantMessage: FC = () => {
               reasoning: ["group-chainOfThought", "group-reasoning"],
               "tool-call": ["group-chainOfThought", "group-tool"],
               "standalone-tool-call": [],
+              source: ["group-sources"],
             })}
           >
             {({ part, children }) => {
               switch (part.type) {
               case "group-chainOfThought":
                 return <div data-slot="aui_chain-of-thought">{children}</div>;
+              case "group-sources":
+                return (
+                  <div className="mt-4 border-t border-slate-200/70 pt-3" data-slot="aui_search-sources">
+                    <div className="mb-2 text-[11px] font-semibold uppercase tracking-[0.12em] text-slate-400">
+                      参考来源
+                    </div>
+                    {children}
+                  </div>
+                );
               case "group-tool":
                 if (ToolGroup) {
                   return <ToolGroup group={part}>{children}</ToolGroup>;
@@ -446,6 +488,8 @@ const AssistantMessage: FC = () => {
                 return <MarkdownText />;
               case "reasoning":
                 return <Reasoning {...part} />;
+              case "source":
+                return part.sourceType === "url" ? <SearchSource source={part} /> : null;
               case "tool-call":
                 return part.toolUI ?? <ToolFallbackComponent {...part} />;
               case "data":
