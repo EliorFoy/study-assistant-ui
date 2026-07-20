@@ -113,6 +113,50 @@ function parseSSEFrame(frame: string) {
   }
 }
 
+const PROVIDER_NAMES: Record<ProviderKind, string> = {
+  "openai-chat": "OpenAI Chat",
+  "openai-responses": "OpenAI Responses",
+  anthropic: "Anthropic Messages",
+};
+
+function providerHttpHint(provider: ProviderKind, status: number) {
+  if (status === 401 || status === 403) return "请检查 API Key 或自定义鉴权请求头。";
+  if (status !== 404) return "";
+  if (provider === "openai-chat") {
+    return "当前 API 类型会请求 /chat/completions；如果服务只提供 /responses，请切换为 OpenAI Responses。";
+  }
+  if (provider === "openai-responses") {
+    return "当前 API 类型会请求 /responses；请确认 Base URL 和服务类型匹配。";
+  }
+  return "当前 API 类型会请求 /messages；请确认 Base URL 和服务类型匹配。";
+}
+
+async function fetchProvider(
+  url: string,
+  init: RequestInit,
+  provider: ProviderKind,
+) {
+  let response: Response;
+  try {
+    response = await fetch(url, init);
+  } catch (error) {
+    if (init.signal instanceof AbortSignal && init.signal.aborted) throw error;
+    const detail = error instanceof Error ? error.message : String(error);
+    throw new Error(
+      `${PROVIDER_NAMES[provider]} 连接失败：${detail}。请确认服务已启动且 Base URL 可访问（${url}）。`,
+    );
+  }
+
+  if (!response.ok) {
+    const detail = await readError(response);
+    const hint = providerHttpHint(provider, response.status);
+    throw new Error(
+      `${PROVIDER_NAMES[provider]} 请求失败 (${response.status})：${detail}${hint ? ` ${hint}` : ""}`,
+    );
+  }
+  return response;
+}
+
 function providerStreamError(json: any) {
   const error = json?.error ?? json?.response?.error;
   if (error) {
@@ -173,7 +217,6 @@ function extractOpenAIChatDelta(json: any) {
 function extractResponsesDelta(json: any) {
   if (json?.type === "response.output_text.delta" && typeof json.delta === "string") return json.delta;
   if (json?.type === "response.refusal.delta" && typeof json.delta === "string") return json.delta;
-  if (json?.type === "response.reasoning_summary_text.delta" && typeof json.delta === "string") return json.delta;
   return "";
 }
 
@@ -189,7 +232,7 @@ function extractResponseText(json: any) {
   if (!Array.isArray(output)) return "";
   return output
     .flatMap((item: any) => (Array.isArray(item?.content) ? item.content : []))
-    .map((part: any) => part?.text ?? part?.transcript ?? "")
+    .map((part: any) => part?.text ?? part?.transcript ?? part?.refusal ?? "")
     .join("");
 }
 
@@ -203,13 +246,12 @@ async function* callOpenAIChat(config: ProviderConfig, messages: ChatMessage[], 
     max_tokens: config.maxTokens,
     stream: config.stream !== false,
   };
-  const res = await fetch(endpoint(base, "chat/completions"), {
+  const res = await fetchProvider(endpoint(base, "chat/completions"), {
     method: "POST",
     headers: openAIHeaders(config),
     body: JSON.stringify(body),
     signal,
-  });
-  if (!res.ok) throw new Error(await readError(res));
+  }, "openai-chat");
 
   if (body.stream) {
     for await (const json of iterateSSE(res)) {
@@ -237,22 +279,34 @@ async function* callOpenAIResponses(config: ProviderConfig, messages: ChatMessag
   };
   if (system) body.instructions = system;
 
-  const res = await fetch(endpoint(base, "responses"), {
+  const res = await fetchProvider(endpoint(base, "responses"), {
     method: "POST",
     headers: openAIHeaders(config),
     body: JSON.stringify(body),
     signal,
-  });
-  if (!res.ok) throw new Error(await readError(res));
+  }, "openai-responses");
 
-  if (body.stream) {
+  const contentType = res.headers.get("content-type")?.toLowerCase() ?? "";
+  if (body.stream && contentType.includes("text/event-stream")) {
+    let emittedText = false;
+    let completedText = "";
     for await (const json of iterateSSE(res)) {
       const delta = extractResponsesDelta(json);
-      if (delta) yield delta;
+      if (delta) {
+        emittedText = true;
+        yield delta;
+      }
+      if (json?.type === "response.completed") {
+        completedText = extractResponseText(json.response);
+      }
     }
+    if (!emittedText && completedText) yield completedText;
+    else if (!emittedText) throw new Error("OpenAI Responses 上游完成了请求，但没有返回可显示文本");
   } else {
     const json = await res.json();
-    yield extractResponseText(json);
+    const text = extractResponseText(json);
+    if (!text) throw new Error("OpenAI Responses 上游没有返回可显示文本");
+    yield text;
   }
 }
 
@@ -268,13 +322,12 @@ async function* callAnthropic(config: ProviderConfig, messages: ChatMessage[], s
   };
   if (system) body.system = system;
 
-  const res = await fetch(endpoint(base, "messages"), {
+  const res = await fetchProvider(endpoint(base, "messages"), {
     method: "POST",
     headers: anthropicHeaders(config),
     body: JSON.stringify(body),
     signal,
-  });
-  if (!res.ok) throw new Error(await readError(res));
+  }, "anthropic");
 
   if (body.stream) {
     for await (const json of iterateSSE(res)) {
@@ -298,6 +351,12 @@ async function* callProvider(config: ProviderConfig, messages: ChatMessage[], si
 
 export async function POST(req: NextRequest) {
   const payload = (await req.json()) as ChatRequest;
+  if (!(["openai-chat", "openai-responses", "anthropic"] as const).includes(payload?.config?.provider)) {
+    return Response.json(
+      { error: "API 类型缺失或无效，请重新选择并保存 API 配置" },
+      { status: 400 },
+    );
+  }
   if (!payload?.config?.model) {
     return Response.json({ error: "Missing config.model" }, { status: 400 });
   }

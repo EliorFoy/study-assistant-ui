@@ -35,6 +35,7 @@ import {
   BrainCircuit,
   ChevronRight,
   CircleHelp,
+  Copy,
   Eraser,
   Eye,
   EyeOff,
@@ -50,6 +51,7 @@ import {
   Settings,
   ShieldCheck,
   Sparkles,
+  Trash2,
   X,
 } from "lucide-react";
 import { useEffect, useMemo, useRef, useState } from "react";
@@ -78,6 +80,31 @@ type ProviderConfig = {
   webSearchMaxResults: number;
 };
 
+type ApiConnectionConfig = Pick<
+  ProviderConfig,
+  | "provider"
+  | "baseUrl"
+  | "apiKey"
+  | "model"
+  | "temperature"
+  | "maxTokens"
+  | "stream"
+  | "anthropicVersion"
+  | "headersJson"
+>;
+
+type ApiProfile = {
+  id: string;
+  name: string;
+  config: ApiConnectionConfig;
+};
+
+type ApiProfileStore = {
+  version: 1;
+  activeId: string;
+  profiles: ApiProfile[];
+};
+
 type WebSearchResult = {
   id?: string;
   title: string;
@@ -87,6 +114,7 @@ type WebSearchResult = {
 };
 
 const SETTINGS_KEY = "study-assistant-ui:settings:v1";
+const API_PROFILES_KEY = "study-assistant-ui:api-profiles:v1";
 const HISTORY_KEY = "study-assistant-ui:main-thread:v1";
 const SIDE_MODEL_KEY = "study-assistant-ui:side-model:v1";
 const SIDE_THREAD_HISTORY_KEY = "study-assistant-ui:side-thread:v1";
@@ -138,6 +166,124 @@ const SEARCH_PROVIDER_DEFAULT_URLS: Record<WebSearchProvider, string> = {
   tavily: "https://api.tavily.com",
   searxng: "http://127.0.0.1:8080",
 };
+
+const API_PROVIDERS: readonly ProviderKind[] = [
+  "openai-chat",
+  "openai-responses",
+  "anthropic",
+];
+
+function pickApiConnectionConfig(settings: ProviderConfig): ApiConnectionConfig {
+  return {
+    provider: settings.provider,
+    baseUrl: settings.baseUrl,
+    apiKey: settings.apiKey,
+    model: settings.model,
+    temperature: settings.temperature,
+    maxTokens: settings.maxTokens,
+    stream: settings.stream,
+    anthropicVersion: settings.anthropicVersion,
+    headersJson: settings.headersJson,
+  };
+}
+
+function applyApiConnectionConfig(
+  settings: ProviderConfig,
+  config: ApiConnectionConfig,
+): ProviderConfig {
+  return { ...settings, ...config };
+}
+
+function defaultApiProfileName(config: ApiConnectionConfig) {
+  return `${PROVIDER_LABELS[config.provider]} · ${config.model}`;
+}
+
+function createApiProfileId() {
+  if (typeof crypto !== "undefined" && typeof crypto.randomUUID === "function") {
+    return crypto.randomUUID();
+  }
+  return `profile-${Date.now()}-${Math.random().toString(36).slice(2, 9)}`;
+}
+
+function initialApiProfileStore(settings: ProviderConfig): ApiProfileStore {
+  const config = pickApiConnectionConfig(settings);
+  return {
+    version: 1,
+    activeId: "default",
+    profiles: [{ id: "default", name: defaultApiProfileName(config), config }],
+  };
+}
+
+function normalizeApiConnectionConfig(
+  value: unknown,
+  fallback: ApiConnectionConfig,
+): ApiConnectionConfig {
+  const candidate = value && typeof value === "object" && !Array.isArray(value)
+    ? value as Partial<ApiConnectionConfig>
+    : {};
+  const provider = API_PROVIDERS.includes(candidate.provider as ProviderKind)
+    ? candidate.provider as ProviderKind
+    : fallback.provider;
+  const finiteNumber = (next: unknown, previous: number) =>
+    typeof next === "number" && Number.isFinite(next) ? next : previous;
+  const stringValue = (next: unknown, previous: string) =>
+    typeof next === "string" ? next : previous;
+
+  return {
+    provider,
+    baseUrl: stringValue(candidate.baseUrl, fallback.baseUrl),
+    apiKey: stringValue(candidate.apiKey, fallback.apiKey),
+    model: stringValue(candidate.model, fallback.model),
+    temperature: finiteNumber(candidate.temperature, fallback.temperature),
+    maxTokens: finiteNumber(candidate.maxTokens, fallback.maxTokens),
+    stream: typeof candidate.stream === "boolean" ? candidate.stream : fallback.stream,
+    anthropicVersion: stringValue(candidate.anthropicVersion, fallback.anthropicVersion),
+    headersJson: stringValue(candidate.headersJson, fallback.headersJson),
+  };
+}
+
+function parseApiProfileStore(value: string | null, legacySettings: ProviderConfig): ApiProfileStore {
+  const fallbackStore = initialApiProfileStore(legacySettings);
+  if (!value) return fallbackStore;
+
+  try {
+    const parsed = JSON.parse(value) as Partial<ApiProfileStore>;
+    if (parsed.version !== 1 || !Array.isArray(parsed.profiles)) return fallbackStore;
+
+    const fallbackConfig = pickApiConnectionConfig(legacySettings);
+    const seenIds = new Set<string>();
+    const profiles = parsed.profiles.flatMap((item, index): ApiProfile[] => {
+      if (!item || typeof item !== "object") return [];
+      const raw = item as Partial<ApiProfile>;
+      const id = typeof raw.id === "string" && raw.id.trim()
+        ? raw.id.trim()
+        : `recovered-${index + 1}`;
+      if (seenIds.has(id)) return [];
+      seenIds.add(id);
+      const config = normalizeApiConnectionConfig(raw.config, fallbackConfig);
+      const name = typeof raw.name === "string" && raw.name.trim()
+        ? raw.name.trim()
+        : defaultApiProfileName(config);
+      return [{ id, name, config }];
+    });
+
+    if (!profiles.length) return fallbackStore;
+    const requestedActiveId = typeof parsed.activeId === "string" ? parsed.activeId : "";
+    const activeId = profiles.some((profile) => profile.id === requestedActiveId)
+      ? requestedActiveId
+      : profiles[0].id;
+    return { version: 1, activeId, profiles };
+  } catch {
+    return fallbackStore;
+  }
+}
+
+function persistApiProfileStore(store: ApiProfileStore, settings: ProviderConfig) {
+  localStorage.setItem(API_PROFILES_KEY, JSON.stringify(store));
+  // Keep the original settings key as a current-settings mirror so existing
+  // installations and older app builds can still read the active connection.
+  localStorage.setItem(SETTINGS_KEY, JSON.stringify(settings));
+}
 
 function normalizeProviderConfig(config: ProviderConfig) {
   return {
@@ -244,40 +390,45 @@ type AppStreamUpdate =
   | { type: "search-started" }
   | { type: "search-results"; results: WebSearchResult[] };
 
-async function readAppSSE(
-  response: Response,
-  onUpdate: (update: AppStreamUpdate) => void,
-) {
+function parseAppSSEFrame(frame: string): AppStreamUpdate | undefined {
+  const event = frame.match(/^event:\s*(.+)$/m)?.[1]?.trim();
+  const data = frame
+    .split(/\r?\n/)
+    .filter((line) => line.startsWith("data:"))
+    .map((line) => line.slice(5).trimStart())
+    .join("\n");
+  if (!event || !data) return undefined;
+  const json = JSON.parse(data);
+  if (event === "delta") {
+    return { type: "delta", text: String(json.text ?? "") };
+  }
+  if (event === "search_started") {
+    return { type: "search-started" };
+  }
+  if (event === "search_results" && Array.isArray(json.results)) {
+    return { type: "search-results", results: json.results as WebSearchResult[] };
+  }
+  if (event === "error") throw new Error(String(json.message ?? "模型请求失败"));
+  return undefined;
+}
+
+async function* iterateAppSSE(response: Response): AsyncGenerator<AppStreamUpdate> {
   if (!response.ok) {
     const errorText = await response.text().catch(() => "");
-    throw new Error(errorText || `${response.status} ${response.statusText}`);
+    let message = errorText;
+    try {
+      const payload = JSON.parse(errorText);
+      message = String(payload?.error ?? payload?.message ?? errorText);
+    } catch {
+      // Keep the original response body when it is not JSON.
+    }
+    throw new Error(message || `${response.status} ${response.statusText}`);
   }
   if (!response.body) throw new Error("浏览器没有收到可读响应流");
 
   const reader = response.body.getReader();
   const decoder = new TextDecoder();
   let buffer = "";
-
-  const processFrame = (frame: string) => {
-    const event = frame.match(/^event:\s*(.+)$/m)?.[1]?.trim();
-    const data = frame
-      .split(/\r?\n/)
-      .filter((line) => line.startsWith("data:"))
-      .map((line) => line.slice(5).trimStart())
-      .join("\n");
-    if (!event || !data) return;
-    const json = JSON.parse(data);
-    if (event === "delta") {
-      onUpdate({ type: "delta", text: String(json.text ?? "") });
-    }
-    if (event === "search_started") {
-      onUpdate({ type: "search-started" });
-    }
-    if (event === "search_results" && Array.isArray(json.results)) {
-      onUpdate({ type: "search-results", results: json.results as WebSearchResult[] });
-    }
-    if (event === "error") throw new Error(String(json.message ?? "模型请求失败"));
-  };
 
   while (true) {
     const { done, value } = await reader.read();
@@ -288,82 +439,66 @@ async function readAppSSE(
     buffer = frames.pop() ?? "";
 
     for (const frame of frames) {
-      processFrame(frame);
+      const update = parseAppSSEFrame(frame);
+      if (update) yield update;
     }
   }
 
   buffer += decoder.decode();
-  if (buffer.trim()) processFrame(buffer);
+  if (buffer.trim()) {
+    const update = parseAppSSEFrame(buffer);
+    if (update) yield update;
+  }
+}
+
+async function readAppSSE(
+  response: Response,
+  onUpdate: (update: AppStreamUpdate) => void,
+) {
+  for await (const update of iterateAppSSE(response)) {
+    onUpdate(update);
+  }
 }
 
 async function* streamAppResponse(response: Response) {
   let text = "";
   let statusText = "";
   let sources: WebSearchResult[] = [];
-  const pending: AppStreamUpdate[] = [];
-  let resolveNext: (() => void) | undefined;
-  let done = false;
-  let streamError: unknown;
 
-  readAppSSE(response, (update) => {
-    pending.push(update);
-    resolveNext?.();
-  })
-    .catch((error) => {
-      streamError = error;
-    })
-    .finally(() => {
-      done = true;
-      resolveNext?.();
-    });
-
-  while (!done || pending.length) {
-    if (!pending.length) {
-      await new Promise<void>((resolve) => (resolveNext = resolve));
-      resolveNext = undefined;
+  for await (const update of iterateAppSSE(response)) {
+    if (update.type === "delta") {
+      text += update.text;
+      statusText = "";
+    } else if (update.type === "search-started") {
+      statusText = "正在联网搜索…";
+    } else {
+      sources = update.results;
+      statusText = `已找到 ${sources.length} 个网页来源，正在整理回答…`;
     }
 
-    while (pending.length) {
-      const update = pending.shift();
-      if (!update) continue;
-      if (update.type === "delta") {
-        text += update.text;
-        statusText = "";
-      } else if (update.type === "search-started") {
-        statusText = "正在联网搜索…";
-      } else {
-        sources = update.results;
-        statusText = `已找到 ${sources.length} 个网页来源，正在整理回答…`;
-      }
-
-      const sourceParts = sources.map((source, index) => ({
-        type: "source" as const,
-        sourceType: "url" as const,
-        id: source.id || `web-search-${index + 1}`,
-        url: source.url,
-        title: `[${index + 1}] ${source.title}`,
-        providerMetadata: {
-          webSearch: {
-            provider: source.provider ?? "web",
-            snippet: source.snippet ?? "",
-          },
+    const sourceParts = sources.map((source, index) => ({
+      type: "source" as const,
+      sourceType: "url" as const,
+      id: source.id || `web-search-${index + 1}`,
+      url: source.url,
+      title: `[${index + 1}] ${source.title}`,
+      providerMetadata: {
+        webSearch: {
+          provider: source.provider ?? "web",
+          snippet: source.snippet ?? "",
         },
-      }));
+      },
+    }));
 
-      yield {
-        content: [
-          ...(text || statusText
-            ? [{ type: "text" as const, text: text || statusText }]
-            : []),
-          ...(text ? sourceParts : []),
-        ],
-      };
-    }
-
-    if (streamError) throw streamError;
+    yield {
+      content: [
+        ...(text || statusText
+          ? [{ type: "text" as const, text: text || statusText }]
+          : []),
+        ...(text ? sourceParts : []),
+      ],
+    };
   }
-
-  if (streamError) throw streamError;
 
   if (!text && sources.length) {
     yield {
@@ -906,32 +1041,66 @@ function SideChat({ open, setOpen, selectedText, selectedContext, settings, onCl
   );
 }
 
-function SettingsSidePanel({ open, setOpen, settings, setSettings }: {
+function SettingsSidePanel({
+  open,
+  setOpen,
+  settings,
+  profileStore,
+  onActivateProfile,
+  onCreateProfile,
+  onDeleteProfile,
+  onSaveProfile,
+}: {
   open: boolean;
   setOpen: (open: boolean) => void;
   settings: ProviderConfig;
-  setSettings: (next: ProviderConfig) => void;
+  profileStore: ApiProfileStore;
+  onActivateProfile: (id: string) => void;
+  onCreateProfile: () => void;
+  onDeleteProfile: (id: string) => void;
+  onSaveProfile: (next: ProviderConfig, name: string) => void;
 }) {
   const [draft, setDraft] = useState(settings);
+  const activeProfile = profileStore.profiles.find(
+    (profile) => profile.id === profileStore.activeId,
+  ) ?? profileStore.profiles[0];
+  const [profileName, setProfileName] = useState(activeProfile?.name ?? "");
   const [formError, setFormError] = useState<string | null>(null);
   const [showApiKey, setShowApiKey] = useState(false);
+  const [testState, setTestState] = useState<{
+    status: "idle" | "testing" | "success" | "error";
+    message: string;
+  }>({ status: "idle", message: "" });
 
   useEffect(() => {
     setDraft(settings);
+    setProfileName(activeProfile?.name ?? "");
     setFormError(null);
     setShowApiKey(false);
-  }, [settings, open]);
+    setTestState({ status: "idle", message: "" });
+  }, [settings, open, profileStore.activeId, activeProfile?.name]);
+
+  const normalizeApiDraft = () => {
+    if (!draft.baseUrl.trim()) throw new Error("请填写 Base URL");
+    if (!draft.model.trim()) throw new Error("请填写模型名称");
+    if (!Number.isFinite(draft.temperature) || draft.temperature < 0 || draft.temperature > 2) {
+      throw new Error("Temperature 需要在 0 到 2 之间");
+    }
+    if (!Number.isFinite(draft.maxTokens) || draft.maxTokens < 1) {
+      throw new Error("Max tokens 必须大于 0");
+    }
+    safeJsonHeaders(draft.headersJson);
+    return {
+      ...draft,
+      baseUrl: draft.baseUrl.trim().replace(/\/+$/, ""),
+      model: draft.model.trim(),
+    };
+  };
 
   const save = () => {
     try {
-      if (!draft.baseUrl.trim()) throw new Error("请填写 Base URL");
-      if (!draft.model.trim()) throw new Error("请填写模型名称");
-      if (!Number.isFinite(draft.temperature) || draft.temperature < 0 || draft.temperature > 2) {
-        throw new Error("Temperature 需要在 0 到 2 之间");
-      }
-      if (!Number.isFinite(draft.maxTokens) || draft.maxTokens < 1) {
-        throw new Error("Max tokens 必须大于 0");
-      }
+      const normalized = normalizeApiDraft();
+      if (!profileName.trim()) throw new Error("请填写配置名称");
       if (!Number.isFinite(draft.webSearchMaxResults) || draft.webSearchMaxResults < 1 || draft.webSearchMaxResults > 10) {
         throw new Error("搜索结果数量需要在 1 到 10 之间");
       }
@@ -951,18 +1120,54 @@ function SettingsSidePanel({ open, setOpen, settings, setSettings }: {
           throw new Error("请填写有效的搜索服务地址");
         }
       }
-      safeJsonHeaders(draft.headersJson);
-      const normalized = {
-        ...draft,
-        baseUrl: draft.baseUrl.trim().replace(/\/$/, ""),
-        model: draft.model.trim(),
-      };
       setFormError(null);
-      setSettings(normalized);
-      localStorage.setItem(SETTINGS_KEY, JSON.stringify(normalized));
+      onSaveProfile(normalized, profileName.trim());
       setOpen(false);
     } catch (error) {
       setFormError(error instanceof Error ? error.message : "设置内容无效");
+    }
+  };
+
+  const testConnection = async () => {
+    let timeoutId: ReturnType<typeof setTimeout> | undefined;
+    try {
+      const normalized = normalizeApiDraft();
+      setFormError(null);
+      setTestState({ status: "testing", message: "正在连接模型服务…" });
+      const controller = new AbortController();
+      timeoutId = setTimeout(() => controller.abort(), 20_000);
+      const config = {
+        ...normalizeProviderConfig(normalized),
+        maxTokens: Math.max(16, Math.min(normalized.maxTokens, 64)),
+        stream: false,
+      };
+      const response = await fetch("/api/chat", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          config,
+          messages: [{ role: "user", content: "这是连接测试。请只回复 OK。" }],
+        }),
+        signal: controller.signal,
+      });
+      let responseText = "";
+      await readAppSSE(response, (update) => {
+        if (update.type === "delta") responseText += update.text;
+      });
+      if (!responseText.trim()) {
+        throw new Error("服务已响应，但没有返回可识别的文本");
+      }
+      const preview = responseText.trim().replace(/\s+/g, " ").slice(0, 80);
+      setTestState({ status: "success", message: `连接成功：${preview}` });
+    } catch (error) {
+      const message = error instanceof Error && error.name === "AbortError"
+        ? "连接超时，请确认服务地址和端口可访问"
+        : error instanceof Error
+          ? error.message
+          : "连接测试失败";
+      setTestState({ status: "error", message });
+    } finally {
+      if (timeoutId !== undefined) clearTimeout(timeoutId);
     }
   };
 
@@ -1000,6 +1205,64 @@ function SettingsSidePanel({ open, setOpen, settings, setSettings }: {
         </div>
 
         <section>
+          <div className="mb-3 text-xs font-semibold uppercase tracking-[0.12em] text-slate-400">配置方案</div>
+          <div className="space-y-3 rounded-2xl border border-slate-200/80 bg-slate-50/60 p-3">
+            <label className="settings-field">
+              <span>已保存的 API 配置</span>
+              <NativeSelect
+                className="settings-input bg-white"
+                value={profileStore.activeId}
+                onChange={(event) => onActivateProfile(event.target.value)}
+              >
+                {profileStore.profiles.map((profile) => (
+                  <option key={profile.id} value={profile.id}>
+                    {profile.name} · {profile.config.model}
+                  </option>
+                ))}
+              </NativeSelect>
+            </label>
+
+            <label className="settings-field">
+              <span>配置名称</span>
+              <Input
+                className="settings-input bg-white"
+                value={profileName}
+                maxLength={80}
+                placeholder="例如：本地 Qwen Responses"
+                onChange={(event) => setProfileName(event.target.value)}
+              />
+            </label>
+
+            <div className="grid grid-cols-2 gap-2">
+              <Button
+                variant="outline"
+                size="sm"
+                type="button"
+                className="h-9 rounded-xl border-slate-200 bg-white text-xs text-slate-600"
+                onClick={onCreateProfile}
+              >
+                <Copy size={14} /> 新建副本
+              </Button>
+              <Button
+                variant="outline"
+                size="sm"
+                type="button"
+                disabled={profileStore.profiles.length <= 1}
+                className="h-9 rounded-xl border-red-100 bg-white text-xs text-red-600 hover:bg-red-50 hover:text-red-700 disabled:text-slate-300"
+                onClick={() => {
+                  if (profileStore.profiles.length <= 1) return;
+                  if (window.confirm(`确定删除配置“${activeProfile?.name ?? "当前配置"}”吗？`)) {
+                    onDeleteProfile(profileStore.activeId);
+                  }
+                }}
+              >
+                <Trash2 size={14} /> 删除配置
+              </Button>
+            </div>
+          </div>
+        </section>
+
+        <section className="mt-7">
           <div className="mb-3 text-xs font-semibold uppercase tracking-[0.12em] text-slate-400">连接配置</div>
           <div className="space-y-4">
             <label className="settings-field">
@@ -1012,12 +1275,6 @@ function SettingsSidePanel({ open, setOpen, settings, setSettings }: {
                   setDraft((prev) => ({
                     ...prev,
                     provider,
-                    baseUrl:
-                      provider === "anthropic"
-                        ? "https://api.anthropic.com/v1"
-                        : provider === "openai-responses"
-                          ? "https://api.openai.com/v1"
-                          : prev.baseUrl || "http://127.0.0.1:8095/v1",
                   }));
                 }}
               >
@@ -1201,9 +1458,23 @@ function SettingsSidePanel({ open, setOpen, settings, setSettings }: {
             {formError}
           </div>
         )}
+        {testState.message && (
+          <div
+            role="status"
+            className={`mt-4 rounded-xl border px-3 py-2.5 text-xs leading-5 ${
+              testState.status === "success"
+                ? "border-emerald-100 bg-emerald-50 text-emerald-700"
+                : testState.status === "error"
+                  ? "border-red-100 bg-red-50 text-red-700"
+                  : "border-blue-100 bg-blue-50 text-blue-700"
+            }`}
+          >
+            {testState.message}
+          </div>
+        )}
       </div>
 
-      <div className="flex gap-2 border-t border-slate-200/80 bg-white p-4">
+      <div className="flex flex-wrap gap-2 border-t border-slate-200/80 bg-white p-4">
         <Button
           variant="outline"
           size="lg"
@@ -1211,6 +1482,7 @@ function SettingsSidePanel({ open, setOpen, settings, setSettings }: {
           onClick={() => {
             setDraft(DEFAULT_SETTINGS);
             setFormError(null);
+            setTestState({ status: "idle", message: "" });
           }}
           type="button"
           title="恢复默认设置"
@@ -1218,7 +1490,18 @@ function SettingsSidePanel({ open, setOpen, settings, setSettings }: {
           <RotateCcw size={15} />
           默认
         </Button>
-        <Button size="lg" className="h-11 flex-1 rounded-xl bg-blue-600 px-4 font-semibold text-white shadow-md shadow-blue-600/20 hover:bg-blue-700" onClick={save} type="button">
+        <Button
+          variant="outline"
+          size="lg"
+          className="h-11 rounded-xl border-blue-100 px-3 text-sm font-medium text-blue-700 hover:bg-blue-50"
+          onClick={testConnection}
+          disabled={testState.status === "testing"}
+          type="button"
+        >
+          <CircleHelp size={15} />
+          {testState.status === "testing" ? "测试中…" : "测试连接"}
+        </Button>
+        <Button size="lg" disabled={testState.status === "testing"} className="h-11 min-w-32 flex-1 rounded-xl bg-blue-600 px-4 font-semibold text-white shadow-md shadow-blue-600/20 hover:bg-blue-700" onClick={save} type="button">
           <Save size={16} /> 保存设置
         </Button>
       </div>
@@ -1256,6 +1539,9 @@ async function serverStorageRemoveItem(key: string) {
 
 function MainApp() {
   const [settings, setSettings] = useState(DEFAULT_SETTINGS);
+  const [profileStore, setProfileStore] = useState<ApiProfileStore>(() =>
+    initialApiProfileStore(DEFAULT_SETTINGS),
+  );
   const [sideMode, setSideMode] = useState<"chat" | "settings" | null>(null);
   const [historyOpen, setHistoryOpen] = useState(false);
   const [selectedText, setSelectedText] = useState("");
@@ -1263,8 +1549,18 @@ function MainApp() {
   const [sideResetTick, setSideResetTick] = useState(0);
 
   useEffect(() => {
-    const loaded = parseSettings(localStorage.getItem(SETTINGS_KEY));
+    const legacySettings = parseSettings(localStorage.getItem(SETTINGS_KEY));
+    const loadedProfiles = parseApiProfileStore(
+      localStorage.getItem(API_PROFILES_KEY),
+      legacySettings,
+    );
+    const activeProfile = loadedProfiles.profiles.find(
+      (profile) => profile.id === loadedProfiles.activeId,
+    ) ?? loadedProfiles.profiles[0];
+    const loaded = applyApiConnectionConfig(legacySettings, activeProfile.config);
+    setProfileStore(loadedProfiles);
     setSettings(loaded);
+    persistApiProfileStore(loadedProfiles, loaded);
 
     // Migrate the earlier single-thread local history into assistant-ui's local thread list.
     const oldRepo = localStorage.getItem(HISTORY_KEY);
@@ -1279,6 +1575,76 @@ function MainApp() {
       localStorage.removeItem(HISTORY_KEY);
     }
   }, []);
+
+  const resetSideModelForConnectionChange = () => {
+    localStorage.removeItem(SIDE_MODEL_KEY);
+    setSideResetTick((tick) => tick + 1);
+  };
+
+  const activateApiProfile = (id: string) => {
+    if (id === profileStore.activeId) return;
+    const profile = profileStore.profiles.find((item) => item.id === id);
+    if (!profile) return;
+    const nextStore = { ...profileStore, activeId: id };
+    const nextSettings = applyApiConnectionConfig(settings, profile.config);
+    setProfileStore(nextStore);
+    setSettings(nextSettings);
+    persistApiProfileStore(nextStore, nextSettings);
+    resetSideModelForConnectionChange();
+  };
+
+  const createApiProfile = () => {
+    const activeProfile = profileStore.profiles.find(
+      (profile) => profile.id === profileStore.activeId,
+    );
+    const id = createApiProfileId();
+    const config = pickApiConnectionConfig(settings);
+    const baseName = activeProfile?.name || defaultApiProfileName(config);
+    const profile: ApiProfile = {
+      id,
+      name: `${baseName} 副本`,
+      config,
+    };
+    const nextStore: ApiProfileStore = {
+      version: 1,
+      activeId: id,
+      profiles: [...profileStore.profiles, profile],
+    };
+    setProfileStore(nextStore);
+    persistApiProfileStore(nextStore, settings);
+    resetSideModelForConnectionChange();
+  };
+
+  const deleteApiProfile = (id: string) => {
+    if (profileStore.profiles.length <= 1) return;
+    const deletedIndex = profileStore.profiles.findIndex((profile) => profile.id === id);
+    if (deletedIndex < 0) return;
+    const profiles = profileStore.profiles.filter((profile) => profile.id !== id);
+    const nextActive = profiles[Math.min(deletedIndex, profiles.length - 1)];
+    const nextStore: ApiProfileStore = {
+      version: 1,
+      activeId: nextActive.id,
+      profiles,
+    };
+    const nextSettings = applyApiConnectionConfig(settings, nextActive.config);
+    setProfileStore(nextStore);
+    setSettings(nextSettings);
+    persistApiProfileStore(nextStore, nextSettings);
+    resetSideModelForConnectionChange();
+  };
+
+  const saveActiveApiProfile = (nextSettings: ProviderConfig, name: string) => {
+    const profiles = profileStore.profiles.map((profile) =>
+      profile.id === profileStore.activeId
+        ? { ...profile, name, config: pickApiConnectionConfig(nextSettings) }
+        : profile,
+    );
+    const nextStore: ApiProfileStore = { ...profileStore, profiles };
+    setProfileStore(nextStore);
+    setSettings(nextSettings);
+    persistApiProfileStore(nextStore, nextSettings);
+    resetSideModelForConnectionChange();
+  };
 
   const adapter = useStudyChatAdapter(settings);
   const threadListAdapter = useMemo(
@@ -1301,8 +1667,17 @@ function MainApp() {
   const mainModelOptions = useMemo(() => getSideModelOptions(settings, ""), [settings]);
   const setMainModel = (model: string) => {
     const next = { ...settings, model };
+    const nextStore: ApiProfileStore = {
+      ...profileStore,
+      profiles: profileStore.profiles.map((profile) =>
+        profile.id === profileStore.activeId
+          ? { ...profile, config: { ...profile.config, model } }
+          : profile,
+      ),
+    };
+    setProfileStore(nextStore);
     setSettings(next);
-    localStorage.setItem(SETTINGS_KEY, JSON.stringify(next));
+    persistApiProfileStore(nextStore, next);
   };
 
   const askInSide = (text: string) => {
@@ -1355,7 +1730,11 @@ function MainApp() {
                 open
                 setOpen={(open) => setSideMode(open ? "settings" : null)}
                 settings={settings}
-                setSettings={setSettings}
+                profileStore={profileStore}
+                onActivateProfile={activateApiProfile}
+                onCreateProfile={createApiProfile}
+                onDeleteProfile={deleteApiProfile}
+                onSaveProfile={saveActiveApiProfile}
               />
             ) : null
           }
@@ -1391,6 +1770,19 @@ function MainApp() {
               </div>
             </div>
             <div className="flex shrink-0 items-center gap-0.5 sm:gap-1">
+              <NativeSelect
+                className="hidden h-8 w-auto max-w-48 rounded-xl border-slate-200 bg-white px-2 text-xs text-slate-600 md:block"
+                value={profileStore.activeId}
+                onChange={(event) => activateApiProfile(event.target.value)}
+                aria-label="切换 API 配置"
+                title="切换 API 配置"
+              >
+                {profileStore.profiles.map((profile) => (
+                  <option key={profile.id} value={profile.id}>
+                    {profile.name}
+                  </option>
+                ))}
+              </NativeSelect>
               <ClearMainButton />
               <Button
                 variant={sideMode === "chat" ? "secondary" : "ghost"}
