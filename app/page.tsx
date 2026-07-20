@@ -198,6 +198,15 @@ function defaultApiProfileName(config: ApiConnectionConfig) {
   return `${PROVIDER_LABELS[config.provider]} · ${config.model}`;
 }
 
+function getApiProfileOptions(store: ApiProfileStore): ModelOption[] {
+  return store.profiles.map((profile) => ({
+    id: profile.id,
+    name: profile.name,
+    description: `${PROVIDER_LABELS[profile.config.provider]} · ${profile.config.model}`,
+    keywords: [profile.config.provider, profile.config.baseUrl, profile.config.model],
+  }));
+}
+
 function createApiProfileId() {
   if (typeof crypto !== "undefined" && typeof crypto.randomUUID === "function") {
     return crypto.randomUUID();
@@ -1071,6 +1080,7 @@ function SettingsSidePanel({
     status: "idle" | "testing" | "success" | "error";
     message: string;
   }>({ status: "idle", message: "" });
+  const profileOptions = useMemo(() => getApiProfileOptions(profileStore), [profileStore]);
 
   useEffect(() => {
     setDraft(settings);
@@ -1209,17 +1219,18 @@ function SettingsSidePanel({
           <div className="space-y-3 rounded-2xl border border-slate-200/80 bg-slate-50/60 p-3">
             <label className="settings-field">
               <span>已保存的 API 配置</span>
-              <NativeSelect
-                className="settings-input bg-white"
+              <ModelSelector
+                models={profileOptions}
                 value={profileStore.activeId}
-                onChange={(event) => onActivateProfile(event.target.value)}
-              >
-                {profileStore.profiles.map((profile) => (
-                  <option key={profile.id} value={profile.id}>
-                    {profile.name} · {profile.config.model}
-                  </option>
-                ))}
-              </NativeSelect>
+                onValueChange={onActivateProfile}
+                registerModelContext={false}
+                searchable={profileOptions.length > 5}
+                variant="outline"
+                size="default"
+                align="start"
+                className="w-full justify-between rounded-lg border-slate-200 bg-white"
+                contentClassName="z-[100]"
+              />
             </label>
 
             <label className="settings-field">
@@ -1665,6 +1676,7 @@ function MainApp() {
     runtimeHook: () => useLocalRuntime(adapter),
   });
   const mainModelOptions = useMemo(() => getSideModelOptions(settings, ""), [settings]);
+  const apiProfileOptions = useMemo(() => getApiProfileOptions(profileStore), [profileStore]);
   const setMainModel = (model: string) => {
     const next = { ...settings, model };
     const nextStore: ApiProfileStore = {
@@ -1770,19 +1782,18 @@ function MainApp() {
               </div>
             </div>
             <div className="flex shrink-0 items-center gap-0.5 sm:gap-1">
-              <NativeSelect
-                className="hidden h-8 w-auto max-w-48 rounded-xl border-slate-200 bg-white px-2 text-xs text-slate-600 md:block"
+              <ModelSelector
+                models={apiProfileOptions}
                 value={profileStore.activeId}
-                onChange={(event) => activateApiProfile(event.target.value)}
-                aria-label="切换 API 配置"
-                title="切换 API 配置"
-              >
-                {profileStore.profiles.map((profile) => (
-                  <option key={profile.id} value={profile.id}>
-                    {profile.name}
-                  </option>
-                ))}
-              </NativeSelect>
+                onValueChange={activateApiProfile}
+                registerModelContext={false}
+                searchable={apiProfileOptions.length > 5}
+                variant="ghost"
+                size="sm"
+                align="end"
+                className="hidden max-w-48 justify-between rounded-full px-2 text-slate-600 md:flex"
+                contentClassName="z-[90]"
+              />
               <ClearMainButton />
               <Button
                 variant={sideMode === "chat" ? "secondary" : "ghost"}

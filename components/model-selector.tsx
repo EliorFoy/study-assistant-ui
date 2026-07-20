@@ -634,6 +634,9 @@ export type ModelSelectorProps = Omit<ModelSelectorRootProps, "children"> &
   VariantProps<typeof modelSelectorTriggerVariants> & {
     /** Render a search input above the model list. */
     searchable?: boolean;
+    /** Register the selected id as assistant-ui's active model name. Disable
+     * this when the selector controls an app-level value such as an API profile. */
+    registerModelContext?: boolean;
     /** Alignment of the dropdown relative to the trigger. Use `"end"` when the
      * trigger sits at the right edge of its container. */
     align?: ModelSelectorContentProps["align"];
@@ -665,6 +668,7 @@ function ModelSelectorModelContext() {
 
 const ModelSelectorImpl = ({
   searchable,
+  registerModelContext = true,
   variant,
   size,
   align,
@@ -674,7 +678,7 @@ const ModelSelectorImpl = ({
 }: ModelSelectorProps) => {
   return (
     <ModelSelectorRoot {...rootProps}>
-      <ModelSelectorModelContext />
+      {registerModelContext && <ModelSelectorModelContext />}
       <ModelSelectorTrigger
         variant={variant}
         size={size}
