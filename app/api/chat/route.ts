@@ -12,6 +12,10 @@ type ProviderKind = "openai-chat" | "openai-responses" | "anthropic";
 
 type ReasoningEffort = "none" | "low" | "medium" | "high";
 
+type StreamChunk =
+  | { type: "text"; text: string }
+  | { type: "reasoning"; text: string };
+
 type ChatMessage = {
   role: "system" | "user" | "assistant";
   content: string;
@@ -217,15 +221,24 @@ function extractOpenAIChatDelta(json: any) {
   return typeof delta === "string" ? delta : "";
 }
 
-function extractResponsesDelta(json: any) {
-  if (json?.type === "response.output_text.delta" && typeof json.delta === "string") return json.delta;
-  if (json?.type === "response.refusal.delta" && typeof json.delta === "string") return json.delta;
-  return "";
+function extractResponsesChunk(json: any): StreamChunk | null {
+  if (json?.type === "response.output_text.delta" && typeof json.delta === "string") {
+    return { type: "text", text: json.delta };
+  }
+  if (json?.type === "response.refusal.delta" && typeof json.delta === "string") {
+    return { type: "text", text: json.delta };
+  }
+  return null;
 }
 
-function extractAnthropicDelta(json: any) {
-  if (json?.type === "content_block_delta" && json?.delta?.type === "text_delta") return json.delta.text ?? "";
-  return "";
+function extractAnthropicChunk(json: any): StreamChunk | null {
+  if (json?.type === "content_block_delta" && json?.delta?.type === "text_delta") {
+    return { type: "text", text: String(json.delta.text ?? "") };
+  }
+  if (json?.type === "content_block_delta" && json?.delta?.type === "thinking_delta") {
+    return { type: "reasoning", text: String(json.delta.thinking ?? "") };
+  }
+  return null;
 }
 
 function normalizeReasoningEffort(value: unknown): ReasoningEffort {
@@ -276,6 +289,29 @@ function extractResponseText(json: any) {
     .join("");
 }
 
+function extractResponseReasoning(json: any) {
+  const output = json?.output;
+  if (!Array.isArray(output)) return "";
+  return output
+    .filter((item: any) => item?.type === "reasoning")
+    .flatMap((item: any) => (Array.isArray(item?.content) ? item.content : []))
+    .map((part: any) => part?.text ?? "")
+    .join("");
+}
+
+function extractOpenAIChatReasoning(json: any) {
+  const message = json?.choices?.[0]?.message ?? {};
+  const candidates = [
+    message.reasoning,
+    message.reasoning_content,
+    message.reasoning_text,
+  ];
+  for (const candidate of candidates) {
+    if (typeof candidate === "string" && candidate.trim()) return candidate;
+  }
+  return "";
+}
+
 async function* callOpenAIChat(config: ProviderConfig, messages: ChatMessage[], signal: AbortSignal) {
   const base = normalizeBaseUrl(config.baseUrl, "https://api.openai.com/v1");
   const { system, chat } = splitSystem(messages);
@@ -298,14 +334,26 @@ async function* callOpenAIChat(config: ProviderConfig, messages: ChatMessage[], 
   if (body.stream === true) {
     for await (const json of iterateSSE(res)) {
       const delta = extractOpenAIChatDelta(json);
-      if (delta) yield delta;
+      if (delta) yield { type: "text", text: delta } satisfies StreamChunk;
+      const choiceDelta = json?.choices?.[0]?.delta;
+      const streamingReasoning = [
+        choiceDelta?.reasoning,
+        choiceDelta?.reasoning_content,
+        choiceDelta?.reasoning_text,
+      ].find((value: unknown) => typeof value === "string" && value.trim());
+      if (typeof streamingReasoning === "string") {
+        yield { type: "reasoning", text: streamingReasoning } satisfies StreamChunk;
+      }
     }
   } else {
     const json = await res.json();
     const content = json?.choices?.[0]?.message?.content;
-    yield Array.isArray(content)
+    const reasoning = extractOpenAIChatReasoning(json);
+    if (reasoning) yield { type: "reasoning", text: reasoning } satisfies StreamChunk;
+    const text = Array.isArray(content)
       ? content.map((part: any) => (typeof part === "string" ? part : part?.text ?? "")).join("")
       : content ?? "";
+    if (text) yield { type: "text", text } satisfies StreamChunk;
   }
 }
 
@@ -333,24 +381,49 @@ async function* callOpenAIResponses(config: ProviderConfig, messages: ChatMessag
   const contentType = res.headers.get("content-type")?.toLowerCase() ?? "";
   if (body.stream === true && contentType.includes("text/event-stream")) {
     let emittedText = false;
+    let emittedReasoning = false;
     let completedText = "";
+    let completedReasoning = "";
     for await (const json of iterateSSE(res)) {
-      const delta = extractResponsesDelta(json);
-      if (delta) {
-        emittedText = true;
-        yield delta;
+      // Only consume full reasoning tokens. This proxy also mirrors the same
+      // content as reasoning_summary_text; using both duplicates the UI text.
+      if (
+        json?.type === "response.reasoning_text.delta" &&
+        typeof json.delta === "string" &&
+        json.delta
+      ) {
+        emittedReasoning = true;
+        yield { type: "reasoning", text: json.delta } satisfies StreamChunk;
+      } else if (
+        json?.type === "response.output_text.delta" ||
+        json?.type === "response.refusal.delta"
+      ) {
+        const chunk = extractResponsesChunk(json);
+        if (chunk?.type === "text" && chunk.text) {
+          emittedText = true;
+          yield chunk;
+        }
       }
       if (json?.type === "response.completed") {
         completedText = extractResponseText(json.response);
+        completedReasoning = extractResponseReasoning(json.response);
       }
     }
-    if (!emittedText && completedText) yield completedText;
-    else if (!emittedText) throw new Error("OpenAI Responses 上游完成了请求，但没有返回可显示文本");
+    if (!emittedReasoning && completedReasoning) {
+      yield { type: "reasoning", text: completedReasoning } satisfies StreamChunk;
+    }
+    if (!emittedText && completedText) {
+      yield { type: "text", text: completedText } satisfies StreamChunk;
+    } else if (!emittedText && !emittedReasoning && !completedReasoning) {
+      throw new Error("OpenAI Responses 上游完成了请求，但没有返回可显示文本");
+    }
   } else {
     const json = await res.json();
+    const reasoning = extractResponseReasoning(json);
     const text = extractResponseText(json);
-    if (!text) throw new Error("OpenAI Responses 上游没有返回可显示文本");
-    yield text;
+    if (reasoning) yield { type: "reasoning", text: reasoning } satisfies StreamChunk;
+    if (text) yield { type: "text", text } satisfies StreamChunk;
+    if (!text && !reasoning) throw new Error("OpenAI Responses 上游没有返回可显示文本");
   }
 }
 
@@ -377,19 +450,30 @@ async function* callAnthropic(config: ProviderConfig, messages: ChatMessage[], s
 
   if (body.stream === true) {
     for await (const json of iterateSSE(res)) {
-      const delta = extractAnthropicDelta(json);
-      if (delta) yield delta;
+      const chunk = extractAnthropicChunk(json);
+      if (chunk?.text) yield chunk;
     }
   } else {
     const json = await res.json();
-    const text = Array.isArray(json?.content)
-      ? json.content.map((part: any) => (part?.type === "text" ? part.text : "")).join("")
-      : "";
-    yield text;
+    const content = Array.isArray(json?.content) ? json.content : [];
+    const reasoning = content
+      .filter((part: any) => part?.type === "thinking")
+      .map((part: any) => part?.thinking ?? "")
+      .join("");
+    const text = content
+      .filter((part: any) => part?.type === "text")
+      .map((part: any) => part?.text ?? "")
+      .join("");
+    if (reasoning) yield { type: "reasoning", text: reasoning } satisfies StreamChunk;
+    if (text) yield { type: "text", text } satisfies StreamChunk;
   }
 }
 
-async function* callProvider(config: ProviderConfig, messages: ChatMessage[], signal: AbortSignal) {
+async function* callProvider(
+  config: ProviderConfig,
+  messages: ChatMessage[],
+  signal: AbortSignal,
+): AsyncGenerator<StreamChunk> {
   if (config.provider === "anthropic") yield* callAnthropic(config, messages, signal);
   else if (config.provider === "openai-responses") yield* callOpenAIResponses(config, messages, signal);
   else yield* callOpenAIChat(config, messages, signal);
@@ -467,8 +551,13 @@ export async function POST(req: NextRequest) {
           }
         }
 
-        for await (const text of callProvider(payload.config, messages, req.signal)) {
-          if (text) controller.enqueue(sse("delta", { text }));
+        for await (const chunk of callProvider(payload.config, messages, req.signal)) {
+          if (!chunk.text) continue;
+          if (chunk.type === "reasoning") {
+            controller.enqueue(sse("reasoning", { text: chunk.text }));
+          } else {
+            controller.enqueue(sse("delta", { text: chunk.text }));
+          }
         }
         controller.enqueue(sse("done", {}));
       } catch (error) {

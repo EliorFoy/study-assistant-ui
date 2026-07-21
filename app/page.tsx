@@ -430,6 +430,7 @@ function toApiMessages(messages: readonly ThreadMessage[]): ChatMessage[] {
 
 type AppStreamUpdate =
   | { type: "delta"; text: string }
+  | { type: "reasoning"; text: string }
   | { type: "search-started" }
   | { type: "search-results"; results: WebSearchResult[] };
 
@@ -444,6 +445,9 @@ function parseAppSSEFrame(frame: string): AppStreamUpdate | undefined {
   const json = JSON.parse(data);
   if (event === "delta") {
     return { type: "delta", text: String(json.text ?? "") };
+  }
+  if (event === "reasoning") {
+    return { type: "reasoning", text: String(json.text ?? "") };
   }
   if (event === "search_started") {
     return { type: "search-started" };
@@ -505,6 +509,7 @@ async function readAppSSE(
 
 async function* streamAppResponse(response: Response) {
   let text = "";
+  let reasoning = "";
   let statusText = "";
   let sources: WebSearchResult[] = [];
 
@@ -512,6 +517,8 @@ async function* streamAppResponse(response: Response) {
     if (update.type === "delta") {
       text += update.text;
       statusText = "";
+    } else if (update.type === "reasoning") {
+      reasoning += update.text;
     } else if (update.type === "search-started") {
       statusText = "正在联网搜索…";
     } else {
@@ -535,6 +542,9 @@ async function* streamAppResponse(response: Response) {
 
     yield {
       content: [
+        ...(reasoning
+          ? [{ type: "reasoning" as const, text: reasoning }]
+          : []),
         ...(text || statusText
           ? [{ type: "text" as const, text: text || statusText }]
           : []),
@@ -543,7 +553,7 @@ async function* streamAppResponse(response: Response) {
     };
   }
 
-  if (!text && sources.length) {
+  if (!text && !reasoning && sources.length) {
     yield {
       content: sources.map((source, index) => ({
         type: "source" as const,
