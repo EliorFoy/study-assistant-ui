@@ -36,23 +36,28 @@ export const AssistantSidebar: FC<AssistantSidebarProps> = ({
 
   return (
     <div className="relative flex min-w-0 flex-1 overflow-hidden">
-      <div className="h-full min-w-0 flex-1" inert={!isDesktop} aria-hidden={!isDesktop}>
+      <div
+        className="h-full min-w-0 flex-1"
+        inert={!isDesktop}
+        aria-hidden={!isDesktop}
+      >
         {children}
       </div>
 
-      <div className="pointer-events-none fixed inset-0 z-50 flex justify-end bg-slate-950/20 backdrop-blur-[2px] lg:bg-transparent lg:backdrop-blur-none">
+      {/* Mobile: modal drawer over the main chat. Desktop: real side column. */}
+      <div className="fixed inset-0 z-50 flex justify-end bg-slate-950/20 backdrop-blur-[2px] lg:static lg:z-auto lg:w-[clamp(22rem,32vw,34rem)] lg:shrink-0 lg:bg-transparent lg:backdrop-blur-none">
         <Button
           variant="ghost"
           type="button"
           aria-label="关闭侧边面板"
-          className="pointer-events-auto absolute inset-0 h-auto cursor-default rounded-none p-0 hover:bg-transparent lg:hidden"
+          className="absolute inset-0 h-auto cursor-default rounded-none p-0 hover:bg-transparent lg:hidden"
           onClick={onClose}
         />
         <aside
           role={isDesktop ? "complementary" : "dialog"}
           aria-modal={isDesktop ? undefined : true}
           aria-label={isDesktop ? "侧边面板" : "侧边面板对话框"}
-          className="pointer-events-auto relative h-full w-[min(100%,30rem)] overflow-hidden bg-white shadow-[-18px_0_50px_-24px_rgba(15,23,42,0.28)] lg:w-[clamp(22rem,32vw,34rem)] lg:border-l lg:border-slate-200/80 lg:shadow-[-12px_0_32px_-20px_rgba(15,23,42,0.28)]"
+          className="relative h-full w-[min(100%,30rem)] overflow-hidden bg-white shadow-[-18px_0_50px_-24px_rgba(15,23,42,0.28)] lg:w-full lg:border-l lg:border-slate-200/80 lg:shadow-none"
         >
           {assistant}
         </aside>
