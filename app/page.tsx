@@ -54,7 +54,7 @@ import {
   Trash2,
   X,
 } from "lucide-react";
-import { useEffect, useMemo, useRef, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 
 type ProviderKind = "openai-chat" | "openai-responses" | "anthropic";
 type WebSearchProvider = "bing" | "tavily" | "searxng";
@@ -78,6 +78,13 @@ type ProviderConfig = {
   webSearchBaseUrl: string;
   webSearchApiKey: string;
   webSearchMaxResults: number;
+};
+
+type SideMode = "chat" | "settings" | null;
+
+type PendingSideQuote = {
+  id: string;
+  text: string;
 };
 
 type ApiConnectionConfig = Pick<
@@ -792,6 +799,14 @@ function formatThreadContext(messages: readonly ThreadMessage[]) {
     : context;
 }
 
+function countContextEntries(contextText: string) {
+  return contextText
+    .split(/\n\n+/)
+    .map((entry) => entry.trim())
+    .filter((entry) => /^\d+\.\s/.test(entry))
+    .length;
+}
+
 function WebSearchToggle() {
   const api = useAui();
   const runConfig = useAuiState((state) => state.composer.runConfig);
@@ -848,7 +863,12 @@ function useSideChatAdapter(settings: ProviderConfig, sideModel: string, context
           ? [
               {
                 role: "system",
-                content: `你是学习辅导助手。用户从主对话打开了侧边聊天，请基于以下主对话上下文回答，但不要在回复里机械复述上下文。\n\n${context}`,
+                content: `你是学习辅导助手。用户从主对话打开了侧边聊天。
+
+下面是主对话上下文（不可见系统资料，请据此理解问题，不要机械复述）：
+${context}
+
+如果用户输入区还有“引用片段”，请优先围绕该片段回答，并同时参考上面的主对话上下文。`,
               },
               ...baseMessages,
             ]
@@ -913,27 +933,34 @@ function getSideModelOptions(settings: ProviderConfig, sideModel: string): Model
   }));
 }
 
-function SideChat({ open, setOpen, selectedText, selectedContext, settings, onClearQuote, onNewSession }: {
+function SideChat({ open, setOpen, pendingQuote, contextText, settings, onQuoteInjected, onNewSession }: {
   open: boolean;
   setOpen: (open: boolean) => void;
-  selectedText: string;
-  selectedContext: string;
+  pendingQuote: PendingSideQuote | null;
+  contextText: string;
   settings: ProviderConfig;
-  onClearQuote?: () => void;
+  onQuoteInjected: (id: string) => void;
   onNewSession?: () => void;
 }) {
   const [sideModel, setSideModel] = useState("");
   const sideModelOptions = useMemo(() => getSideModelOptions(settings, sideModel), [settings, sideModel]);
-  const trimmedSelected = selectedText.trim();
-  const trimmedContext = selectedContext.trim();
-  const hasQuote = Boolean(trimmedSelected || trimmedContext);
-  const contextText = useMemo(() => {
-    if (!hasQuote) return "";
-    return `用户选中的片段：\n${trimmedSelected || "无"}\n\n主对话上下文：\n${trimmedContext || "无"}`;
-  }, [hasQuote, trimmedSelected, trimmedContext]);
   const adapter = useSideChatAdapter(settings, sideModel, contextText);
   const historyAdapter = useMemo(() => createHistoryAdapter(SIDE_THREAD_HISTORY_KEY), []);
   const runtime = useLocalRuntime(adapter, { adapters: { history: historyAdapter } });
+  const contextEntryCount = useMemo(() => countContextEntries(contextText), [contextText]);
+  const trimmedContext = contextText.trim();
+
+  useEffect(() => {
+    if (!pendingQuote) return;
+    const frame = requestAnimationFrame(() => {
+      runtime.thread.composer.setQuote({
+        text: pendingQuote.text,
+        messageId: pendingQuote.id,
+      });
+      onQuoteInjected(pendingQuote.id);
+    });
+    return () => cancelAnimationFrame(frame);
+  }, [onQuoteInjected, pendingQuote, runtime]);
   const SideComposerModelSelector = () => (
     <ModelSelector
       models={sideModelOptions}
@@ -948,9 +975,8 @@ function SideChat({ open, setOpen, selectedText, selectedContext, settings, onCl
     />
   );
 
-  // Load the persisted side-chat model choice once. History is intentionally
-  // *not* wiped on unmount anymore — a fresh session is triggered explicitly by
-  // "新建" or by capturing a new quote (MainApp remounts this component).
+  // Load the persisted side-chat model choice once. Side history is cleared
+  // only by the explicit "新建" action.
   useEffect(() => {
     setSideModel(localStorage.getItem(SIDE_MODEL_KEY) || "");
   }, []);
@@ -970,7 +996,11 @@ function SideChat({ open, setOpen, selectedText, selectedContext, settings, onCl
           </div>
           <div className="min-w-0">
             <h2 className="text-sm font-semibold text-slate-900">学习支线</h2>
-            <p className="truncate text-[11px] text-slate-500">基于主对话上下文继续探索</p>
+            <p className="truncate text-[11px] text-slate-500">
+              {trimmedContext
+                ? `主对话上下文已注入 · ${contextEntryCount || "若干"} 段`
+                : "可继续追问，或从主对话再次引用"}
+            </p>
           </div>
         </div>
         <div className="flex shrink-0 items-center gap-1">
@@ -998,41 +1028,26 @@ function SideChat({ open, setOpen, selectedText, selectedContext, settings, onCl
         </div>
       </div>
 
-      {hasQuote && (
-        <div className="border-b border-blue-100 bg-blue-50/60 px-4 py-3 text-xs">
-          <div className="mb-1.5 flex items-center justify-between gap-2">
-            <div className="flex items-center gap-1.5 font-medium text-blue-700">
-              <PanelRightOpen size={12} />
-              已引用主对话内容
-            </div>
-            {onClearQuote && (
-              <Button
-                variant="ghost"
-                size="xs"
-                type="button"
-                onClick={onClearQuote}
-                className="h-6 rounded-md px-1.5 text-blue-600 hover:bg-blue-100/70"
-              >
-                清除引用
-              </Button>
-            )}
-          </div>
-          {trimmedSelected && (
-            <div className="rounded-xl border border-blue-100 bg-white/90 px-3 py-2 shadow-sm shadow-blue-100/30">
-              <div className="max-h-32 overflow-y-auto whitespace-pre-wrap break-words leading-5 text-slate-700">{trimmedSelected}</div>
-            </div>
-          )}
-          {trimmedContext && (
-            <Collapsible className="mt-1.5">
-              <CollapsibleTrigger className="group flex items-center gap-1 text-slate-500 outline-none hover:text-slate-700 focus-visible:ring-2 focus-visible:ring-blue-200">
+      {trimmedContext && (
+        <div className="border-b border-indigo-100 bg-indigo-50/50 px-4 py-2.5 text-xs">
+          <Collapsible>
+            <CollapsibleTrigger className="group flex w-full items-center justify-between gap-2 text-left outline-none">
+              <span className="flex min-w-0 items-center gap-1.5 font-medium text-indigo-700">
+                <BookOpen size={12} className="shrink-0" />
+                <span className="truncate">
+                  主对话上下文已注入
+                  {contextEntryCount > 0 ? ` · ${contextEntryCount} 段` : ""}
+                </span>
+              </span>
+              <span className="flex shrink-0 items-center gap-1 text-[11px] font-normal text-indigo-500">
+                预览
                 <ChevronRight className="size-3 transition-transform group-data-panel-open:rotate-90" />
-                主对话上下文预览
-              </CollapsibleTrigger>
-              <CollapsibleContent className="mt-1 max-h-32 overflow-y-auto whitespace-pre-wrap break-words rounded-lg border border-slate-200 bg-white/70 px-2.5 py-1.5 text-slate-600">
-                {trimmedContext}
-              </CollapsibleContent>
-            </Collapsible>
-          )}
+              </span>
+            </CollapsibleTrigger>
+            <CollapsibleContent className="mt-2 max-h-36 overflow-y-auto whitespace-pre-wrap break-words rounded-xl border border-indigo-100 bg-white/90 px-3 py-2 leading-5 text-slate-600">
+              {trimmedContext}
+            </CollapsibleContent>
+          </Collapsible>
         </div>
       )}
 
@@ -1040,7 +1055,7 @@ function SideChat({ open, setOpen, selectedText, selectedContext, settings, onCl
         <AssistantRuntimeProvider runtime={runtime}>
           <Thread
             components={{ Welcome: SideWelcome }}
-            enableSelectionToolbar={false}
+            enableSelectionToolbar
             composerExtras={<WebSearchToggle />}
             modelSelector={<SideComposerModelSelector />}
           />
@@ -1553,10 +1568,10 @@ function MainApp() {
   const [profileStore, setProfileStore] = useState<ApiProfileStore>(() =>
     initialApiProfileStore(DEFAULT_SETTINGS),
   );
-  const [sideMode, setSideMode] = useState<"chat" | "settings" | null>(null);
+  const [sideMode, setSideMode] = useState<SideMode>(null);
   const [historyOpen, setHistoryOpen] = useState(false);
-  const [selectedText, setSelectedText] = useState("");
-  const [selectedContext, setSelectedContext] = useState("");
+  const [sideContextText, setSideContextText] = useState("");
+  const [pendingSideQuote, setPendingSideQuote] = useState<PendingSideQuote | null>(null);
   const [sideResetTick, setSideResetTick] = useState(0);
 
   useEffect(() => {
@@ -1585,6 +1600,14 @@ function MainApp() {
       localStorage.setItem(`study-assistant-ui:thread-list:messages:${remoteId}`, oldRepo);
       localStorage.removeItem(HISTORY_KEY);
     }
+  }, []);
+
+  const changeSideMode = useCallback((nextMode: SideMode) => {
+    setSideMode(nextMode);
+  }, []);
+
+  const markSideQuoteInjected = useCallback((id: string) => {
+    setPendingSideQuote((current) => current?.id === id ? null : current);
   }, []);
 
   const resetSideModelForConnectionChange = () => {
@@ -1693,29 +1716,20 @@ function MainApp() {
   };
 
   const askInSide = (text: string) => {
-    // Capturing a new quote starts a fresh side-chat session so the new quote
-    // isn’t mixed with old history. If the user wants to keep chatting on the
-    // previous side session they can close it without clicking the toolbar.
-    if (typeof window !== "undefined") {
-      localStorage.removeItem(SIDE_THREAD_HISTORY_KEY);
-    }
-    setSelectedText(text);
-    setSelectedContext(formatThreadContext(runtime.thread.getState().messages));
-    setSideMode("chat");
-    setSideResetTick((tick) => tick + 1);
-  };
-
-  const clearSideQuote = () => {
-    setSelectedText("");
-    setSelectedContext("");
+    setSideContextText(formatThreadContext(runtime.thread.getState().messages));
+    setPendingSideQuote({
+      id: `main-quote-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`,
+      text,
+    });
+    changeSideMode("chat");
   };
 
   const newSideSession = () => {
     if (typeof window !== "undefined") {
       localStorage.removeItem(SIDE_THREAD_HISTORY_KEY);
     }
-    setSelectedText("");
-    setSelectedContext("");
+    setSideContextText("");
+    setPendingSideQuote(null);
     setSideResetTick((tick) => tick + 1);
   };
 
@@ -1724,23 +1738,23 @@ function MainApp() {
       <div className="flex h-[100dvh] overflow-hidden bg-slate-50">
         <LeftHistorySidebar open={historyOpen} onClose={() => setHistoryOpen(false)} />
         <AssistantSidebar
-          onClose={() => setSideMode(null)}
+          onClose={() => changeSideMode(null)}
           assistant={
             sideMode === "chat" ? (
               <SideChat
                 key={sideResetTick}
                 open
-                setOpen={(open) => setSideMode(open ? "chat" : null)}
-                selectedText={selectedText}
-                selectedContext={selectedContext}
+                setOpen={(open) => changeSideMode(open ? "chat" : null)}
+                pendingQuote={pendingSideQuote}
+                contextText={sideContextText}
                 settings={settings}
-                onClearQuote={clearSideQuote}
+                onQuoteInjected={markSideQuoteInjected}
                 onNewSession={newSideSession}
               />
             ) : sideMode === "settings" ? (
               <SettingsSidePanel
                 open
-                setOpen={(open) => setSideMode(open ? "settings" : null)}
+                setOpen={(open) => changeSideMode(open ? "settings" : null)}
                 settings={settings}
                 profileStore={profileStore}
                 onActivateProfile={activateApiProfile}
@@ -1802,7 +1816,7 @@ function MainApp() {
                 type="button"
                 title="侧边聊天"
                 aria-label="侧边聊天"
-                onClick={() => setSideMode((mode) => (mode === "chat" ? null : "chat"))}
+                onClick={() => changeSideMode(sideMode === "chat" ? null : "chat")}
               >
                 <PanelRightOpen size={15} /> <span className="hidden sm:inline">学习支线</span>
               </Button>
@@ -1813,7 +1827,7 @@ function MainApp() {
                 type="button"
                 title="API 设置"
                 aria-label="API 设置"
-                onClick={() => setSideMode((mode) => (mode === "settings" ? null : "settings"))}
+                onClick={() => changeSideMode(sideMode === "settings" ? null : "settings")}
               >
                 <Settings size={15} /> <span className="hidden sm:inline">设置</span>
               </Button>

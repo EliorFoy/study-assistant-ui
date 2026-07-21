@@ -66,6 +66,7 @@ import {
   createContext,
   useContext,
   useEffect,
+  useId,
   useState,
   type ComponentType,
   type FC,
@@ -98,6 +99,7 @@ type ThreadContextValue = ThreadComponents & {
   onAskSide?: (text: string) => void;
   composerExtras?: ReactNode;
   modelSelector?: ReactNode;
+  threadScopeId?: string;
 };
 
 export type ThreadProps = {
@@ -121,21 +123,23 @@ const isNewChatView = (s: AssistantState) =>
 
 export const Thread: FC<ThreadProps> = ({ components = EMPTY_COMPONENTS, onAskSide, enableSelectionToolbar = true, composerExtras, modelSelector }) => {
   const isEmpty = useAuiState(isNewChatView);
+  const threadScopeId = useId();
 
   return (
-    <ThreadComponentsContext.Provider value={{ ...components, onAskSide, composerExtras, modelSelector }}>
+    <ThreadComponentsContext.Provider value={{ ...components, onAskSide, composerExtras, modelSelector, threadScopeId }}>
       <ThreadRoot isEmpty={isEmpty} enableSelectionToolbar={enableSelectionToolbar} />
     </ThreadComponentsContext.Provider>
   );
 };
 
 const ThreadRoot: FC<{ isEmpty: boolean; enableSelectionToolbar: boolean }> = ({ isEmpty, enableSelectionToolbar }) => {
-  const { Welcome = ThreadWelcome } = useContext(ThreadComponentsContext);
+  const { Welcome = ThreadWelcome, threadScopeId } = useContext(ThreadComponentsContext);
 
   return (
     <ScrollAreaPrimitive.Root
       render={
         <ThreadPrimitive.Root
+          data-thread-scope={threadScopeId}
           className="aui-root aui-thread-root @container flex h-full flex-col bg-transparent"
         />
       }
@@ -211,13 +215,28 @@ const ThreadScrollToBottom: FC = () => {
 };
 
 const FloatingSelectionToolbar: FC = () => {
-  const { onAskSide } = useContext(ThreadComponentsContext);
+  const { onAskSide, threadScopeId } = useContext(ThreadComponentsContext);
   const [selectedText, setSelectedText] = useState("");
+  const [isInScope, setIsInScope] = useState(false);
 
   useEffect(() => {
     const updateSelection = () => {
-      const text = window.getSelection()?.toString().trim() ?? "";
-      if (text) setSelectedText(text);
+      const selection = window.getSelection();
+      const text = selection?.toString().trim() ?? "";
+      const findScope = (node: Node | null | undefined) => {
+        const element = node instanceof Element ? node : node?.parentElement;
+        return element
+          ?.closest<HTMLElement>("[data-thread-scope]")
+          ?.getAttribute("data-thread-scope");
+      };
+      const belongsToThread = Boolean(
+        text &&
+        threadScopeId &&
+        findScope(selection?.anchorNode) === threadScopeId &&
+        findScope(selection?.focusNode) === threadScopeId,
+      );
+      setIsInScope(belongsToThread);
+      setSelectedText(belongsToThread ? text : "");
     };
     document.addEventListener("selectionchange", updateSelection);
     document.addEventListener("mouseup", updateSelection);
@@ -227,11 +246,17 @@ const FloatingSelectionToolbar: FC = () => {
       document.removeEventListener("mouseup", updateSelection);
       document.removeEventListener("keyup", updateSelection);
     };
-  }, []);
+  }, [threadScopeId]);
 
   return (
-    <SelectionToolbarPrimitive.Root className="selection-toolbar flex items-center gap-1 rounded-lg border bg-popover px-1 py-1 shadow-md">
+    <SelectionToolbarPrimitive.Root
+      className={cn(
+        "selection-toolbar items-center gap-1 rounded-lg border bg-popover px-1 py-1 shadow-md",
+        isInScope ? "flex" : "hidden",
+      )}
+    >
       <SelectionToolbarPrimitive.Quote
+        disabled={!isInScope}
         render={
           <Button
             variant="ghost"
@@ -255,6 +280,7 @@ const FloatingSelectionToolbar: FC = () => {
           onClick={(event) => {
             event.preventDefault();
             event.stopPropagation();
+            if (!isInScope) return;
             const text = (window.getSelection()?.toString().trim() || selectedText).trim();
             if (!text) return;
             onAskSide(text);
