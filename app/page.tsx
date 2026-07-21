@@ -43,7 +43,8 @@ import {
   Globe2,
   GraduationCap,
   Lightbulb,
-  Menu,
+  PanelLeftClose,
+  PanelLeftOpen,
   PanelRightOpen,
   Plus,
   RotateCcw,
@@ -129,6 +130,7 @@ const HISTORY_KEY = "study-assistant-ui:main-thread:v1";
 const SIDE_MODEL_KEY = "study-assistant-ui:side-model:v1";
 const SIDE_THREAD_HISTORY_KEY = "study-assistant-ui:side-thread:v1";
 const REASONING_EFFORT_KEY = "study-assistant-ui:reasoning-effort:v1";
+const HISTORY_OPEN_KEY = "study-assistant-ui:history-open:v1";
 
 const DEFAULT_SETTINGS: ProviderConfig = {
   provider: "openai-chat",
@@ -725,17 +727,8 @@ function EmptyThread() {
 }
 
 function LeftHistorySidebar({ open, onClose }: { open: boolean; onClose: () => void }) {
-  const [isDesktop, setIsDesktop] = useState(false);
-
-  useEffect(() => {
-    const media = window.matchMedia("(min-width: 1024px)");
-    const update = () => setIsDesktop(media.matches);
-    update();
-    media.addEventListener("change", update);
-    return () => media.removeEventListener("change", update);
-  }, []);
-
-  const isAccessible = open || isDesktop;
+  // Keep the sidebar out of the main layout flow so collapsing it does not
+  // reflow the chat viewport. Desktop and mobile both use an overlay drawer.
 
   return (
     <>
@@ -745,13 +738,13 @@ function LeftHistorySidebar({ open, onClose }: { open: boolean; onClose: () => v
           type="button"
           aria-label="关闭会话列表"
           onClick={onClose}
-          className="fixed inset-0 z-40 h-auto rounded-none bg-slate-950/25 p-0 backdrop-blur-[2px] hover:bg-slate-950/25 lg:hidden"
+          className="fixed inset-0 z-40 h-auto rounded-none bg-slate-950/20 p-0 backdrop-blur-[1px] hover:bg-slate-950/20"
         />
       )}
       <aside
-        aria-hidden={!isAccessible}
-        inert={!isAccessible}
-        className={`fixed inset-y-0 left-0 z-50 flex h-full w-[17.5rem] shrink-0 flex-col border-r border-slate-200/80 bg-slate-50/95 p-3 shadow-2xl shadow-slate-950/10 backdrop-blur-xl transition-transform duration-200 ease-out lg:static lg:z-auto lg:translate-x-0 lg:shadow-none ${open ? "translate-x-0" : "-translate-x-full"}`}
+        aria-hidden={!open}
+        inert={!open}
+        className={`fixed inset-y-0 left-0 z-50 flex h-full w-[17.5rem] shrink-0 flex-col border-r border-slate-200/80 bg-slate-50/98 p-3 shadow-2xl shadow-slate-950/15 backdrop-blur-xl transition-transform duration-200 ease-out ${open ? "translate-x-0" : "-translate-x-full"}`}
         onClickCapture={(event) => {
           const target = event.target as HTMLElement;
           if (target.closest('[data-slot="aui_thread-list-item-trigger"], [data-slot="aui_thread-list-new"]')) {
@@ -776,7 +769,7 @@ function LeftHistorySidebar({ open, onClose }: { open: boolean; onClose: () => v
             title="关闭会话列表"
             aria-label="关闭会话列表"
             onClick={onClose}
-            className="size-9 rounded-lg text-slate-500 hover:bg-slate-200/70 lg:hidden"
+            className="size-9 rounded-lg text-slate-500 hover:bg-slate-200/70"
           >
             <X size={17} />
           </Button>
@@ -1615,7 +1608,7 @@ function MainApp() {
     initialApiProfileStore(DEFAULT_SETTINGS),
   );
   const [sideMode, setSideMode] = useState<SideMode>(null);
-  const [historyOpen, setHistoryOpen] = useState(false);
+  const [historyOpen, setHistoryOpen] = useState(true);
   const [sideContextText, setSideContextText] = useState("");
   const [pendingSideQuote, setPendingSideQuote] = useState<PendingSideQuote | null>(null);
   const [sideResetTick, setSideResetTick] = useState(0);
@@ -1642,6 +1635,13 @@ function MainApp() {
       setReasoningEffort(loaded.reasoningEffort);
     }
 
+    const savedHistoryOpen = localStorage.getItem(HISTORY_OPEN_KEY);
+    if (savedHistoryOpen === "0" || savedHistoryOpen === "false") {
+      setHistoryOpen(false);
+    } else if (savedHistoryOpen === "1" || savedHistoryOpen === "true") {
+      setHistoryOpen(true);
+    }
+
     // Migrate the earlier single-thread local history into assistant-ui's local thread list.
     const oldRepo = localStorage.getItem(HISTORY_KEY);
     const threadListKey = "study-assistant-ui:thread-list:threads";
@@ -1659,6 +1659,10 @@ function MainApp() {
   useEffect(() => {
     localStorage.setItem(REASONING_EFFORT_KEY, reasoningEffort);
   }, [reasoningEffort]);
+
+  useEffect(() => {
+    localStorage.setItem(HISTORY_OPEN_KEY, historyOpen ? "1" : "0");
+  }, [historyOpen]);
 
   const setReasoningEffortValue = useCallback((effort: ReasoningEffort) => {
     setReasoningEffort(effort);
@@ -1854,13 +1858,14 @@ function MainApp() {
               <Button
                 variant="ghost"
                 size="icon"
-                className="size-9 rounded-xl text-slate-600 lg:hidden"
+                className="size-9 rounded-xl text-slate-600"
                 type="button"
-                title="打开会话列表"
-                aria-label="打开会话列表"
-                onClick={() => setHistoryOpen(true)}
+                title={historyOpen ? "收起会话列表" : "展开会话列表"}
+                aria-label={historyOpen ? "收起会话列表" : "展开会话列表"}
+                aria-pressed={historyOpen}
+                onClick={() => setHistoryOpen((open) => !open)}
               >
-                <Menu size={18} />
+                {historyOpen ? <PanelLeftClose size={18} /> : <PanelLeftOpen size={18} />}
               </Button>
               <div className="min-w-0">
                 <div className="flex items-center gap-2">
