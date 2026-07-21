@@ -1613,6 +1613,7 @@ function MainApp() {
   const [pendingSideQuote, setPendingSideQuote] = useState<PendingSideQuote | null>(null);
   const [sideResetTick, setSideResetTick] = useState(0);
   const [reasoningEffort, setReasoningEffort] = useState<ReasoningEffort>(DEFAULT_SETTINGS.reasoningEffort);
+  const mainThreadSurfaceRef = useRef<HTMLDivElement>(null);
 
   useEffect(() => {
     const legacySettings = parseSettings(localStorage.getItem(SETTINGS_KEY));
@@ -1684,9 +1685,68 @@ function MainApp() {
     });
   }, []);
 
-  const changeSideMode = useCallback((nextMode: SideMode) => {
-    setSideMode(nextMode);
+  const preserveMainThreadScroll = useCallback((update: () => void) => {
+    const surface = mainThreadSurfaceRef.current;
+    const viewport = surface?.querySelector<HTMLElement>('[data-slot="aui_thread-viewport"]');
+    if (!surface || !viewport) {
+      update();
+      return;
+    }
+
+    const viewportRect = viewport.getBoundingClientRect();
+    const messages = Array.from(
+      surface.querySelectorAll<HTMLElement>(
+        '[data-slot="aui_assistant-message-root"], [data-slot="aui_user-message-root"]',
+      ),
+    );
+
+    // Prefer the first message intersecting the viewport top. Anchoring a
+    // message survives width reflow better than raw scrollTop alone.
+    let anchor: HTMLElement | null = null;
+    let anchorOffset = 0;
+    for (const message of messages) {
+      const rect = message.getBoundingClientRect();
+      if (rect.bottom > viewportRect.top + 8 && rect.top < viewportRect.bottom) {
+        anchor = message;
+        anchorOffset = rect.top - viewportRect.top;
+        break;
+      }
+    }
+
+    const previousTop = viewport.scrollTop;
+    const previousBehavior = viewport.style.scrollBehavior;
+    viewport.style.scrollBehavior = "auto";
+
+    update();
+
+    const restore = () => {
+      const currentViewport = mainThreadSurfaceRef.current
+        ?.querySelector<HTMLElement>('[data-slot="aui_thread-viewport"]');
+      if (!currentViewport) return;
+
+      currentViewport.style.scrollBehavior = "auto";
+      if (anchor?.isConnected) {
+        const nextOffset =
+          anchor.getBoundingClientRect().top - currentViewport.getBoundingClientRect().top;
+        currentViewport.scrollTop += nextOffset - anchorOffset;
+      } else {
+        currentViewport.scrollTop = previousTop;
+      }
+      currentViewport.style.scrollBehavior = previousBehavior;
+    };
+
+    // Two frames after React commit, then one more after layout/paint settles.
+    requestAnimationFrame(() => {
+      requestAnimationFrame(() => {
+        restore();
+        requestAnimationFrame(restore);
+      });
+    });
   }, []);
+
+  const changeSideMode = useCallback((nextMode: SideMode) => {
+    preserveMainThreadScroll(() => setSideMode(nextMode));
+  }, [preserveMainThreadScroll]);
 
   const markSideQuoteInjected = useCallback((id: string) => {
     setPendingSideQuote((current) => current?.id === id ? null : current);
@@ -1922,7 +1982,7 @@ function MainApp() {
             </div>
           </header>
 
-          <div className="study-thread-surface min-h-0 flex-1">
+          <div ref={mainThreadSurfaceRef} className="study-thread-surface min-h-0 flex-1">
             <Thread
               onAskSide={askInSide}
               components={{ Welcome: EmptyThread }}
