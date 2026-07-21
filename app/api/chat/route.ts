@@ -10,6 +10,8 @@ export const runtime = "nodejs";
 
 type ProviderKind = "openai-chat" | "openai-responses" | "anthropic";
 
+type ReasoningEffort = "none" | "low" | "medium" | "high";
+
 type ChatMessage = {
   role: "system" | "user" | "assistant";
   content: string;
@@ -25,6 +27,7 @@ type ProviderConfig = {
   stream?: boolean;
   anthropicVersion?: string;
   headers?: Record<string, string>;
+  reasoningEffort?: ReasoningEffort;
 };
 
 type ChatRequest = {
@@ -222,8 +225,45 @@ function extractResponsesDelta(json: any) {
 
 function extractAnthropicDelta(json: any) {
   if (json?.type === "content_block_delta" && json?.delta?.type === "text_delta") return json.delta.text ?? "";
-  if (json?.type === "content_block_delta" && json?.delta?.type === "thinking_delta") return json.delta.thinking ?? "";
   return "";
+}
+
+function normalizeReasoningEffort(value: unknown): ReasoningEffort {
+  if (value === "low" || value === "medium" || value === "high" || value === "none") {
+    return value;
+  }
+  return "none";
+}
+
+function applyOpenAIChatReasoning(body: Record<string, unknown>, effort: ReasoningEffort) {
+  // Local Qwen / vLLM style backends commonly honor chat_template_kwargs.
+  body.chat_template_kwargs = {
+    enable_thinking: effort !== "none",
+  };
+  // OpenAI reasoning models honor reasoning_effort.
+  if (effort !== "none") {
+    body.reasoning_effort = effort;
+  }
+}
+
+function applyOpenAIResponsesReasoning(body: Record<string, unknown>, effort: ReasoningEffort) {
+  body.reasoning = { effort };
+}
+
+function applyAnthropicReasoning(body: Record<string, unknown>, effort: ReasoningEffort) {
+  if (effort === "none") {
+    body.thinking = { type: "disabled" };
+    return;
+  }
+  const budgets: Record<Exclude<ReasoningEffort, "none">, number> = {
+    low: 1024,
+    medium: 4096,
+    high: 8192,
+  };
+  body.thinking = {
+    type: "enabled",
+    budget_tokens: budgets[effort],
+  };
 }
 
 function extractResponseText(json: any) {
@@ -239,13 +279,15 @@ function extractResponseText(json: any) {
 async function* callOpenAIChat(config: ProviderConfig, messages: ChatMessage[], signal: AbortSignal) {
   const base = normalizeBaseUrl(config.baseUrl, "https://api.openai.com/v1");
   const { system, chat } = splitSystem(messages);
-  const body = {
+  const effort = normalizeReasoningEffort(config.reasoningEffort);
+  const body: Record<string, unknown> = {
     model: config.model,
     messages: system ? [{ role: "system" as const, content: system }, ...chat] : chat,
     temperature: config.temperature,
     max_tokens: config.maxTokens,
     stream: config.stream !== false,
   };
+  applyOpenAIChatReasoning(body, effort);
   const res = await fetchProvider(endpoint(base, "chat/completions"), {
     method: "POST",
     headers: openAIHeaders(config),
@@ -253,7 +295,7 @@ async function* callOpenAIChat(config: ProviderConfig, messages: ChatMessage[], 
     signal,
   }, "openai-chat");
 
-  if (body.stream) {
+  if (body.stream === true) {
     for await (const json of iterateSSE(res)) {
       const delta = extractOpenAIChatDelta(json);
       if (delta) yield delta;
@@ -270,6 +312,7 @@ async function* callOpenAIChat(config: ProviderConfig, messages: ChatMessage[], 
 async function* callOpenAIResponses(config: ProviderConfig, messages: ChatMessage[], signal: AbortSignal) {
   const base = normalizeBaseUrl(config.baseUrl, "https://api.openai.com/v1");
   const { system, chat } = splitSystem(messages);
+  const effort = normalizeReasoningEffort(config.reasoningEffort);
   const body: Record<string, unknown> = {
     model: config.model,
     input: chat.map((m) => ({ role: m.role, content: m.content })),
@@ -278,6 +321,7 @@ async function* callOpenAIResponses(config: ProviderConfig, messages: ChatMessag
     stream: config.stream !== false,
   };
   if (system) body.instructions = system;
+  applyOpenAIResponsesReasoning(body, effort);
 
   const res = await fetchProvider(endpoint(base, "responses"), {
     method: "POST",
@@ -287,7 +331,7 @@ async function* callOpenAIResponses(config: ProviderConfig, messages: ChatMessag
   }, "openai-responses");
 
   const contentType = res.headers.get("content-type")?.toLowerCase() ?? "";
-  if (body.stream && contentType.includes("text/event-stream")) {
+  if (body.stream === true && contentType.includes("text/event-stream")) {
     let emittedText = false;
     let completedText = "";
     for await (const json of iterateSSE(res)) {
@@ -313,6 +357,7 @@ async function* callOpenAIResponses(config: ProviderConfig, messages: ChatMessag
 async function* callAnthropic(config: ProviderConfig, messages: ChatMessage[], signal: AbortSignal) {
   const base = normalizeBaseUrl(config.baseUrl, "https://api.anthropic.com/v1");
   const { system, chat } = splitSystem(messages);
+  const effort = normalizeReasoningEffort(config.reasoningEffort);
   const body: Record<string, unknown> = {
     model: config.model,
     messages: chat.map((m) => ({ role: m.role, content: m.content })),
@@ -321,6 +366,7 @@ async function* callAnthropic(config: ProviderConfig, messages: ChatMessage[], s
     stream: config.stream !== false,
   };
   if (system) body.system = system;
+  applyAnthropicReasoning(body, effort);
 
   const res = await fetchProvider(endpoint(base, "messages"), {
     method: "POST",
@@ -329,7 +375,7 @@ async function* callAnthropic(config: ProviderConfig, messages: ChatMessage[], s
     signal,
   }, "anthropic");
 
-  if (body.stream) {
+  if (body.stream === true) {
     for await (const json of iterateSSE(res)) {
       const delta = extractAnthropicDelta(json);
       if (delta) yield delta;

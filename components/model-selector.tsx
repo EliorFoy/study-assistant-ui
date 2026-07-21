@@ -570,7 +570,7 @@ export type ModelSelectorEffortProps = ComponentPropsWithoutRef<"div"> & {
 };
 
 function ModelSelectorEffort({
-  label = "Thinking",
+  label = "思考强度",
   className,
   onKeyDown,
   ...props

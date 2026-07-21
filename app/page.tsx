@@ -58,6 +58,7 @@ import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 
 type ProviderKind = "openai-chat" | "openai-responses" | "anthropic";
 type WebSearchProvider = "bing" | "tavily" | "searxng";
+type ReasoningEffort = "none" | "low" | "medium" | "high";
 
 type ChatMessage = {
   role: "system" | "user" | "assistant";
@@ -74,6 +75,7 @@ type ProviderConfig = {
   stream: boolean;
   anthropicVersion: string;
   headersJson: string;
+  reasoningEffort: ReasoningEffort;
   webSearchProvider: WebSearchProvider;
   webSearchBaseUrl: string;
   webSearchApiKey: string;
@@ -98,6 +100,7 @@ type ApiConnectionConfig = Pick<
   | "stream"
   | "anthropicVersion"
   | "headersJson"
+  | "reasoningEffort"
 >;
 
 type ApiProfile = {
@@ -125,6 +128,7 @@ const API_PROFILES_KEY = "study-assistant-ui:api-profiles:v1";
 const HISTORY_KEY = "study-assistant-ui:main-thread:v1";
 const SIDE_MODEL_KEY = "study-assistant-ui:side-model:v1";
 const SIDE_THREAD_HISTORY_KEY = "study-assistant-ui:side-thread:v1";
+const REASONING_EFFORT_KEY = "study-assistant-ui:reasoning-effort:v1";
 
 const DEFAULT_SETTINGS: ProviderConfig = {
   provider: "openai-chat",
@@ -136,6 +140,7 @@ const DEFAULT_SETTINGS: ProviderConfig = {
   stream: true,
   anthropicVersion: "2023-06-01",
   headersJson: "{}",
+  reasoningEffort: "none",
   webSearchProvider: "bing",
   webSearchBaseUrl: "",
   webSearchApiKey: "",
@@ -180,6 +185,20 @@ const API_PROVIDERS: readonly ProviderKind[] = [
   "anthropic",
 ];
 
+const REASONING_EFFORTS: readonly ReasoningEffort[] = [
+  "none",
+  "low",
+  "medium",
+  "high",
+];
+
+const REASONING_EFFORT_OPTIONS = [
+  { id: "none", name: "关闭" },
+  { id: "low", name: "低" },
+  { id: "medium", name: "中" },
+  { id: "high", name: "高" },
+] as const;
+
 function pickApiConnectionConfig(settings: ProviderConfig): ApiConnectionConfig {
   return {
     provider: settings.provider,
@@ -191,6 +210,7 @@ function pickApiConnectionConfig(settings: ProviderConfig): ApiConnectionConfig 
     stream: settings.stream,
     anthropicVersion: settings.anthropicVersion,
     headersJson: settings.headersJson,
+    reasoningEffort: settings.reasoningEffort,
   };
 }
 
@@ -244,6 +264,9 @@ function normalizeApiConnectionConfig(
     typeof next === "number" && Number.isFinite(next) ? next : previous;
   const stringValue = (next: unknown, previous: string) =>
     typeof next === "string" ? next : previous;
+  const reasoningEffort = REASONING_EFFORTS.includes(candidate.reasoningEffort as ReasoningEffort)
+    ? candidate.reasoningEffort as ReasoningEffort
+    : fallback.reasoningEffort;
 
   return {
     provider,
@@ -255,6 +278,7 @@ function normalizeApiConnectionConfig(
     stream: typeof candidate.stream === "boolean" ? candidate.stream : fallback.stream,
     anthropicVersion: stringValue(candidate.anthropicVersion, fallback.anthropicVersion),
     headersJson: stringValue(candidate.headersJson, fallback.headersJson),
+    reasoningEffort,
   };
 }
 
@@ -312,6 +336,9 @@ function normalizeProviderConfig(config: ProviderConfig) {
     stream: Boolean(config.stream),
     anthropicVersion: config.anthropicVersion,
     headers: safeJsonHeaders(config.headersJson),
+    reasoningEffort: REASONING_EFFORTS.includes(config.reasoningEffort)
+      ? config.reasoningEffort
+      : "none",
   };
 }
 
@@ -930,15 +957,18 @@ function getSideModelOptions(settings: ProviderConfig, sideModel: string): Model
     id,
     name: id,
     description: id === settings.model ? "主聊天当前模型" : undefined,
+    efforts: REASONING_EFFORT_OPTIONS,
   }));
 }
 
-function SideChat({ open, setOpen, pendingQuote, contextText, settings, onQuoteInjected, onNewSession }: {
+function SideChat({ open, setOpen, pendingQuote, contextText, settings, reasoningEffort, onReasoningEffortChange, onQuoteInjected, onNewSession }: {
   open: boolean;
   setOpen: (open: boolean) => void;
   pendingQuote: PendingSideQuote | null;
   contextText: string;
   settings: ProviderConfig;
+  reasoningEffort: ReasoningEffort;
+  onReasoningEffortChange: (effort: ReasoningEffort) => void;
   onQuoteInjected: (id: string) => void;
   onNewSession?: () => void;
 }) {
@@ -966,6 +996,12 @@ function SideChat({ open, setOpen, pendingQuote, contextText, settings, onQuoteI
       models={sideModelOptions}
       value={sideModel.trim() || settings.model}
       onValueChange={(model) => setSideModel(model === settings.model ? "" : model)}
+      effort={reasoningEffort}
+      onEffortChange={(effort) => {
+        if (REASONING_EFFORTS.includes(effort as ReasoningEffort)) {
+          onReasoningEffortChange(effort as ReasoningEffort);
+        }
+      }}
       searchable
       variant="ghost"
       size="sm"
@@ -1573,6 +1609,7 @@ function MainApp() {
   const [sideContextText, setSideContextText] = useState("");
   const [pendingSideQuote, setPendingSideQuote] = useState<PendingSideQuote | null>(null);
   const [sideResetTick, setSideResetTick] = useState(0);
+  const [reasoningEffort, setReasoningEffort] = useState<ReasoningEffort>(DEFAULT_SETTINGS.reasoningEffort);
 
   useEffect(() => {
     const legacySettings = parseSettings(localStorage.getItem(SETTINGS_KEY));
@@ -1588,6 +1625,13 @@ function MainApp() {
     setSettings(loaded);
     persistApiProfileStore(loadedProfiles, loaded);
 
+    const savedEffort = localStorage.getItem(REASONING_EFFORT_KEY);
+    if (REASONING_EFFORTS.includes(savedEffort as ReasoningEffort)) {
+      setReasoningEffort(savedEffort as ReasoningEffort);
+    } else if (REASONING_EFFORTS.includes(loaded.reasoningEffort)) {
+      setReasoningEffort(loaded.reasoningEffort);
+    }
+
     // Migrate the earlier single-thread local history into assistant-ui's local thread list.
     const oldRepo = localStorage.getItem(HISTORY_KEY);
     const threadListKey = "study-assistant-ui:thread-list:threads";
@@ -1600,6 +1644,30 @@ function MainApp() {
       localStorage.setItem(`study-assistant-ui:thread-list:messages:${remoteId}`, oldRepo);
       localStorage.removeItem(HISTORY_KEY);
     }
+  }, []);
+
+  useEffect(() => {
+    localStorage.setItem(REASONING_EFFORT_KEY, reasoningEffort);
+  }, [reasoningEffort]);
+
+  const setReasoningEffortValue = useCallback((effort: ReasoningEffort) => {
+    setReasoningEffort(effort);
+    setSettings((previous) => {
+      const next = { ...previous, reasoningEffort: effort };
+      setProfileStore((store) => {
+        const nextStore: ApiProfileStore = {
+          ...store,
+          profiles: store.profiles.map((profile) =>
+            profile.id === store.activeId
+              ? { ...profile, config: { ...profile.config, reasoningEffort: effort } }
+              : profile,
+          ),
+        };
+        persistApiProfileStore(nextStore, next);
+        return nextStore;
+      });
+      return next;
+    });
   }, []);
 
   const changeSideMode = useCallback((nextMode: SideMode) => {
@@ -1623,6 +1691,7 @@ function MainApp() {
     const nextSettings = applyApiConnectionConfig(settings, profile.config);
     setProfileStore(nextStore);
     setSettings(nextSettings);
+    setReasoningEffort(nextSettings.reasoningEffort);
     persistApiProfileStore(nextStore, nextSettings);
     resetSideModelForConnectionChange();
   };
@@ -1663,6 +1732,7 @@ function MainApp() {
     const nextSettings = applyApiConnectionConfig(settings, nextActive.config);
     setProfileStore(nextStore);
     setSettings(nextSettings);
+    setReasoningEffort(nextSettings.reasoningEffort);
     persistApiProfileStore(nextStore, nextSettings);
     resetSideModelForConnectionChange();
   };
@@ -1676,6 +1746,7 @@ function MainApp() {
     const nextStore: ApiProfileStore = { ...profileStore, profiles };
     setProfileStore(nextStore);
     setSettings(nextSettings);
+    setReasoningEffort(nextSettings.reasoningEffort);
     persistApiProfileStore(nextStore, nextSettings);
     resetSideModelForConnectionChange();
   };
@@ -1748,6 +1819,8 @@ function MainApp() {
                 pendingQuote={pendingSideQuote}
                 contextText={sideContextText}
                 settings={settings}
+                reasoningEffort={reasoningEffort}
+                onReasoningEffortChange={setReasoningEffortValue}
                 onQuoteInjected={markSideQuoteInjected}
                 onNewSession={newSideSession}
               />
@@ -1844,6 +1917,12 @@ function MainApp() {
                   models={mainModelOptions}
                   value={settings.model}
                   onValueChange={setMainModel}
+                  effort={reasoningEffort}
+                  onEffortChange={(effort) => {
+                    if (REASONING_EFFORTS.includes(effort as ReasoningEffort)) {
+                      setReasoningEffortValue(effort as ReasoningEffort);
+                    }
+                  }}
                   searchable
                   size="sm"
                   variant="ghost"
