@@ -29,6 +29,71 @@ const ANIMATION_DURATION = 200;
 
 const pressable = "active:scale-[0.98]";
 
+
+const TOOL_LABELS: Record<string, { running: string; complete: string }> = {
+  get_workspace_info: { running: "正在读取工作区信息", complete: "已读取工作区信息" },
+  list_dir: { running: "正在浏览项目目录", complete: "已浏览项目目录" },
+  read_file: { running: "正在读取项目文件", complete: "已读取项目文件" },
+  search_text: { running: "正在搜索项目代码", complete: "已搜索项目代码" },
+};
+
+function toolLabel(toolName: string, running: boolean) {
+  const known = TOOL_LABELS[toolName];
+  if (known) return running ? known.running : known.complete;
+  return running ? `正在调用 ${toolName}` : `已调用 ${toolName}`;
+}
+
+function safeObject(value: unknown): Record<string, unknown> | null {
+  return value && typeof value === "object" && !Array.isArray(value)
+    ? (value as Record<string, unknown>)
+    : null;
+}
+
+function summarizeToolArgs(toolName: string, argsText?: string) {
+  if (!argsText) return null;
+  try {
+    const args = JSON.parse(argsText) as Record<string, unknown>;
+    if (toolName === "get_workspace_info") return "当前工作区";
+    if (toolName === "list_dir") return String(args.path || ".");
+    if (toolName === "read_file") {
+      const range = args.startLine || args.endLine
+        ? ` · ${String(args.startLine || 1)}–${String(args.endLine || "末尾")} 行`
+        : "";
+      return `${String(args.path || "未指定文件")}${range}`;
+    }
+    if (toolName === "search_text") {
+      const scope = args.path ? ` · ${String(args.path)}` : "";
+      return `“${String(args.query || "")}”${scope}`;
+    }
+  } catch {
+    return null;
+  }
+  return null;
+}
+
+function summarizeToolResult(toolName: string, result: unknown) {
+  const value = safeObject(result);
+  if (!value) return typeof result === "string" ? result : null;
+  if (typeof value.error === "string") return value.error;
+  if (toolName === "get_workspace_info") {
+    return value.bound ? `工作区：${String(value.root || "已绑定")}` : "尚未绑定工作区";
+  }
+  if (toolName === "list_dir") {
+    const entries = Array.isArray(value.entries) ? value.entries : [];
+    return `发现 ${entries.length} 个文件或目录`;
+  }
+  if (toolName === "read_file") {
+    const start = Number(value.startLine || 1);
+    const end = Number(value.endLine || start);
+    return `读取 ${String(value.path || "文件")} · ${start}–${end} 行`;
+  }
+  if (toolName === "search_text") {
+    const hits = Array.isArray(value.hits) ? value.hits : [];
+    return `找到 ${hits.length} 处匹配`;
+  }
+  return null;
+}
+
 export type ToolFallbackRootProps = Omit<
   React.ComponentProps<typeof Collapsible>,
   "open" | "onOpenChange"
@@ -139,7 +204,7 @@ function ToolFallbackTrigger({
     status?.type === "incomplete" && status.reason === "cancelled";
 
   const Icon = statusIconMap[statusType];
-  const label = isCancelled ? "Cancelled tool" : "Used tool";
+  const label = isCancelled ? "工具调用已取消" : toolLabel(toolName, isRunning);
 
   return (
     <CollapsibleTrigger
@@ -166,7 +231,7 @@ function ToolFallbackTrigger({
         )}
       >
         <span>
-          {label}: <b>{toolName}</b>
+          {label}
         </span>
         {isRunning && (
           <span
@@ -174,7 +239,7 @@ function ToolFallbackTrigger({
             data-slot="tool-fallback-trigger-shimmer"
             className="aui-tool-fallback-trigger-shimmer shimmer pointer-events-none absolute inset-0 motion-reduce:animate-none"
           >
-            {label}: <b>{toolName}</b>
+            {label}
           </span>
         )}
       </span>
@@ -229,12 +294,15 @@ function ToolFallbackContent({
 
 function ToolFallbackArgs({
   argsText,
+  toolName,
   className,
   ...props
 }: React.ComponentProps<"div"> & {
   argsText?: string;
+  toolName: string;
 }) {
   if (!argsText) return null;
+  const summary = summarizeToolArgs(toolName, argsText);
 
   return (
     <div
@@ -242,21 +310,33 @@ function ToolFallbackArgs({
       className={cn("aui-tool-fallback-args", className)}
       {...props}
     >
-      <pre className="aui-tool-fallback-args-value bg-muted/50 text-foreground/90 rounded-md p-2.5 text-xs whitespace-pre-wrap">
-        {argsText}
-      </pre>
+      {summary && (
+        <div className="rounded-lg border border-slate-200/80 bg-slate-50 px-3 py-2 text-xs text-slate-600">
+          {summary}
+        </div>
+      )}
+      <details className="mt-1.5 text-xs text-slate-400">
+        <summary className="cursor-pointer select-none hover:text-slate-600">查看调用参数</summary>
+        <pre className="mt-1.5 overflow-x-auto rounded-md bg-slate-950 p-2.5 text-[11px] leading-5 text-slate-200 whitespace-pre-wrap">
+          {argsText}
+        </pre>
+      </details>
     </div>
   );
 }
 
 function ToolFallbackResult({
   result,
+  toolName,
   className,
   ...props
 }: React.ComponentProps<"div"> & {
   result?: unknown;
+  toolName: string;
 }) {
   if (result === undefined) return null;
+  const summary = summarizeToolResult(toolName, result);
+  const details = typeof result === "string" ? result : JSON.stringify(result, null, 2);
 
   return (
     <div
@@ -264,12 +344,18 @@ function ToolFallbackResult({
       className={cn("aui-tool-fallback-result", className)}
       {...props}
     >
-      <p className="aui-tool-fallback-result-header text-muted-foreground text-xs font-medium">
-        Result:
-      </p>
-      <pre className="aui-tool-fallback-result-content bg-muted/50 text-foreground/90 mt-1 rounded-md p-2.5 text-xs whitespace-pre-wrap">
-        {typeof result === "string" ? result : JSON.stringify(result, null, 2)}
-      </pre>
+      {summary && (
+        <div className="flex items-center gap-1.5 text-xs text-emerald-700">
+          <CheckIcon className="size-3.5" />
+          <span>{summary}</span>
+        </div>
+      )}
+      <details className="mt-1.5 text-xs text-slate-400">
+        <summary className="cursor-pointer select-none hover:text-slate-600">查看工具结果</summary>
+        <pre className="mt-1.5 max-h-64 overflow-auto rounded-md bg-slate-950 p-2.5 text-[11px] leading-5 text-slate-200 whitespace-pre-wrap">
+          {details}
+        </pre>
+      </details>
     </div>
   );
 }
@@ -555,6 +641,7 @@ const ToolFallbackImpl: ToolCallMessagePartComponent = ({
         <ToolFallbackError status={status} />
         <ToolFallbackArgs
           argsText={argsText}
+          toolName={toolName}
           className={cn(isCancelled && "opacity-60")}
         />
         {isRequiresAction && (
@@ -566,7 +653,7 @@ const ToolFallbackImpl: ToolCallMessagePartComponent = ({
             respondToApproval={respondToApproval}
           />
         )}
-        {!isCancelled && <ToolFallbackResult result={result} />}
+        {!isCancelled && <ToolFallbackResult result={result} toolName={toolName} />}
       </ToolFallbackContent>
     </ToolFallbackRoot>
   );

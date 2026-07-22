@@ -22,6 +22,7 @@ import {
 } from "@/components/tool-group";
 import { TooltipIconButton } from "@/components/tooltip-icon-button";
 import { Button } from "@/components/ui/button";
+import type { CodeLocation } from "@/components/editor/code-workbench";
 import { ScrollBar } from "@/components/ui/scroll-area";
 import { cn } from "@/lib/utils";
 import { ScrollArea as ScrollAreaPrimitive } from "@base-ui/react/scroll-area";
@@ -51,6 +52,7 @@ import {
   CopyIcon,
   DownloadIcon,
   ExternalLinkIcon,
+  FileCode2Icon,
   MessageSquarePlusIcon,
   MicIcon,
   MoreHorizontalIcon,
@@ -97,6 +99,7 @@ export type ThreadComponents = {
 
 type ThreadContextValue = ThreadComponents & {
   onAskSide?: (text: string) => void;
+  onOpenCode?: (location: CodeLocation) => void;
   composerExtras?: ReactNode;
   modelSelector?: ReactNode;
   threadScopeId?: string;
@@ -105,6 +108,7 @@ type ThreadContextValue = ThreadComponents & {
 export type ThreadProps = {
   components?: ThreadComponents | undefined;
   onAskSide?: (text: string) => void;
+  onOpenCode?: (location: CodeLocation) => void;
   enableSelectionToolbar?: boolean;
   composerExtras?: ReactNode;
   modelSelector?: ReactNode;
@@ -121,12 +125,12 @@ const isNewChatView = (s: AssistantState) =>
   s.thread.messages.length === 0 &&
   (!s.thread.isLoading || s.threads.isLoading);
 
-export const Thread: FC<ThreadProps> = ({ components = EMPTY_COMPONENTS, onAskSide, enableSelectionToolbar = true, composerExtras, modelSelector }) => {
+export const Thread: FC<ThreadProps> = ({ components = EMPTY_COMPONENTS, onAskSide, onOpenCode, enableSelectionToolbar = true, composerExtras, modelSelector }) => {
   const isEmpty = useAuiState(isNewChatView);
   const threadScopeId = useId();
 
   return (
-    <ThreadComponentsContext.Provider value={{ ...components, onAskSide, composerExtras, modelSelector, threadScopeId }}>
+    <ThreadComponentsContext.Provider value={{ ...components, onAskSide, onOpenCode, composerExtras, modelSelector, threadScopeId }}>
       <ThreadRoot isEmpty={isEmpty} enableSelectionToolbar={enableSelectionToolbar} />
     </ThreadComponentsContext.Provider>
   );
@@ -598,7 +602,7 @@ const UserMessage: FC = () => {
               </blockquote>
             )}
           </MessagePrimitive.Quote>
-          <MessagePrimitive.Parts />
+          <MessagePrimitive.Parts components={{ Text: UserMessageText }} />
         </div>
         <div className="aui-user-action-bar-wrapper absolute start-0 top-1/2 -translate-x-full -translate-y-1/2 pe-2 peer-empty:hidden rtl:translate-x-full">
           <UserActionBar />
@@ -610,6 +614,47 @@ const UserMessage: FC = () => {
         className="col-span-full col-start-1 row-start-3 -me-1 justify-end"
       />
     </MessagePrimitive.Root>
+  );
+};
+
+const CODE_CONTEXT_PATTERN = /```code-context\r?\nfile:\s*([^\r\n]+)\r?\nlines:\s*(\d+)\s*-\s*(\d+)\r?\nlanguage:\s*([^\r\n]+)\r?\n([\s\S]*?)\r?\n```\s*$/;
+
+const UserMessageText: FC<{ text: string }> = ({ text }) => {
+  const { onOpenCode } = useContext(ThreadComponentsContext);
+  const match = text.match(CODE_CONTEXT_PATTERN);
+  if (!match) return <>{text}</>;
+
+  const [, path, startLineText, endLineText, language, code] = match;
+  const prompt = text.slice(0, match.index).trim();
+  const startLine = Number(startLineText);
+  const endLine = Number(endLineText);
+
+  return (
+    <div className="space-y-2.5">
+      {prompt && <div className="whitespace-pre-wrap">{prompt}</div>}
+      <div className="overflow-hidden rounded-xl border border-white/25 bg-slate-950/95 text-left text-slate-100 shadow-sm">
+        <button
+          type="button"
+          className="flex w-full items-center gap-2 border-b border-white/10 px-3 py-2 text-xs transition-colors hover:bg-white/10"
+          onClick={() => onOpenCode?.({
+            id: `message-code-${Date.now()}`,
+            path,
+            line: startLine,
+            endLine,
+          })}
+          title={onOpenCode ? "在编辑器中打开" : path}
+        >
+          <FileCode2Icon className="size-3.5 shrink-0 text-blue-300" />
+          <span className="min-w-0 flex-1 truncate font-medium">{path}</span>
+          <span className="shrink-0 text-slate-400">L{startLine}–{endLine}</span>
+          {onOpenCode && <ExternalLinkIcon className="size-3 shrink-0 text-slate-400" />}
+        </button>
+        <div className="max-h-64 overflow-auto p-3 font-mono text-[12px] leading-5">
+          <div className="mb-1 text-[10px] uppercase tracking-wider text-slate-500">{language}</div>
+          <pre className="whitespace-pre-wrap break-words">{code}</pre>
+        </div>
+      </div>
+    </div>
   );
 };
 

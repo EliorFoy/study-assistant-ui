@@ -5,11 +5,16 @@ import {
   searchWeb,
   type WebSearchConfig,
 } from "@/lib/web-search";
+import {
+  executeReadOnlyTool,
+  loadWorkspaceConfig,
+  type ReadOnlyToolCall,
+  type ReadOnlyToolName,
+} from "@/lib/workspace";
 
 export const runtime = "nodejs";
 
 type ProviderKind = "openai-chat" | "openai-responses" | "anthropic";
-
 type ReasoningEffort = "none" | "low" | "medium" | "high";
 
 type StreamChunk =
@@ -38,9 +43,21 @@ type ChatRequest = {
   config: ProviderConfig;
   messages: ChatMessage[];
   search?: WebSearchConfig;
+  agent?: {
+    enabled?: boolean;
+    maxToolCalls?: number;
+  };
 };
 
 const encoder = new TextEncoder();
+const MAX_AGENT_TOOL_CALLS = 32;
+
+const READ_ONLY_TOOL_NAMES = new Set<ReadOnlyToolName>([
+  "list_dir",
+  "read_file",
+  "search_text",
+  "get_workspace_info",
+]);
 
 function sse(event: string, data: unknown) {
   return encoder.encode(`event: ${event}\ndata: ${JSON.stringify(data)}\n\n`);
@@ -115,53 +132,8 @@ function parseSSEFrame(frame: string) {
   try {
     return JSON.parse(data);
   } catch {
-    // Some local servers send keep-alives or plain text fragments; ignore malformed frames.
     return undefined;
   }
-}
-
-const PROVIDER_NAMES: Record<ProviderKind, string> = {
-  "openai-chat": "OpenAI Chat",
-  "openai-responses": "OpenAI Responses",
-  anthropic: "Anthropic Messages",
-};
-
-function providerHttpHint(provider: ProviderKind, status: number) {
-  if (status === 401 || status === 403) return "请检查 API Key 或自定义鉴权请求头。";
-  if (status !== 404) return "";
-  if (provider === "openai-chat") {
-    return "当前 API 类型会请求 /chat/completions；如果服务只提供 /responses，请切换为 OpenAI Responses。";
-  }
-  if (provider === "openai-responses") {
-    return "当前 API 类型会请求 /responses；请确认 Base URL 和服务类型匹配。";
-  }
-  return "当前 API 类型会请求 /messages；请确认 Base URL 和服务类型匹配。";
-}
-
-async function fetchProvider(
-  url: string,
-  init: RequestInit,
-  provider: ProviderKind,
-) {
-  let response: Response;
-  try {
-    response = await fetch(url, init);
-  } catch (error) {
-    if (init.signal instanceof AbortSignal && init.signal.aborted) throw error;
-    const detail = error instanceof Error ? error.message : String(error);
-    throw new Error(
-      `${PROVIDER_NAMES[provider]} 连接失败：${detail}。请确认服务已启动且 Base URL 可访问（${url}）。`,
-    );
-  }
-
-  if (!response.ok) {
-    const detail = await readError(response);
-    const hint = providerHttpHint(provider, response.status);
-    throw new Error(
-      `${PROVIDER_NAMES[provider]} 请求失败 (${response.status})：${detail}${hint ? ` ${hint}` : ""}`,
-    );
-  }
-  return response;
 }
 
 function providerStreamError(json: any) {
@@ -212,11 +184,32 @@ async function* iterateSSE(res: Response) {
   }
 }
 
+async function fetchProvider(url: string, init: RequestInit, kind: ProviderKind) {
+  let res: Response;
+  try {
+    res = await fetch(url, init);
+  } catch (error) {
+    const message = error instanceof Error ? error.message : String(error);
+    throw new Error(`${kind} 请求 ${url} 失败：${message}`);
+  }
+  if (!res.ok) {
+    const detail = await readError(res);
+    const hint =
+      kind === "openai-responses" && res.status === 404
+        ? " 该地址可能不支持 Responses；请检查 API 类型是否误选为 OpenAI Chat。"
+        : kind === "openai-chat" && res.status === 404
+          ? " 该地址可能不支持 Chat Completions；若是本地 Responses 端口请改用 OpenAI Responses。"
+          : "";
+    throw new Error(`${kind} 请求 ${url} 失败（${res.status}）。${detail}${hint}`);
+  }
+  return res;
+}
+
 function extractOpenAIChatDelta(json: any) {
   const choice = json?.choices?.[0];
   const delta = choice?.delta?.content ?? choice?.text;
   if (Array.isArray(delta)) {
-    return delta.map((part) => (typeof part === "string" ? part : part?.text ?? "")).join("");
+    return delta.map((part: any) => (typeof part === "string" ? part : part?.text ?? "")).join("");
   }
   return typeof delta === "string" ? delta : "";
 }
@@ -249,11 +242,9 @@ function normalizeReasoningEffort(value: unknown): ReasoningEffort {
 }
 
 function applyOpenAIChatReasoning(body: Record<string, unknown>, effort: ReasoningEffort) {
-  // Local Qwen / vLLM style backends commonly honor chat_template_kwargs.
   body.chat_template_kwargs = {
     enable_thinking: effort !== "none",
   };
-  // OpenAI reasoning models honor reasoning_effort.
   if (effort !== "none") {
     body.reasoning_effort = effort;
   }
@@ -312,16 +303,22 @@ function extractOpenAIChatReasoning(json: any) {
   return "";
 }
 
-async function* callOpenAIChat(config: ProviderConfig, messages: ChatMessage[], signal: AbortSignal) {
+async function* callOpenAIChat(
+  config: ProviderConfig,
+  messages: ChatMessage[],
+  signal: AbortSignal,
+  options?: { forceNonStream?: boolean },
+): AsyncGenerator<StreamChunk> {
   const base = normalizeBaseUrl(config.baseUrl, "https://api.openai.com/v1");
   const { system, chat } = splitSystem(messages);
   const effort = normalizeReasoningEffort(config.reasoningEffort);
+  const stream = options?.forceNonStream ? false : config.stream !== false;
   const body: Record<string, unknown> = {
     model: config.model,
     messages: system ? [{ role: "system" as const, content: system }, ...chat] : chat,
     temperature: config.temperature,
     max_tokens: config.maxTokens,
-    stream: config.stream !== false,
+    stream,
   };
   applyOpenAIChatReasoning(body, effort);
   const res = await fetchProvider(endpoint(base, "chat/completions"), {
@@ -331,7 +328,7 @@ async function* callOpenAIChat(config: ProviderConfig, messages: ChatMessage[], 
     signal,
   }, "openai-chat");
 
-  if (body.stream === true) {
+  if (stream) {
     for await (const json of iterateSSE(res)) {
       const delta = extractOpenAIChatDelta(json);
       if (delta) yield { type: "text", text: delta } satisfies StreamChunk;
@@ -357,16 +354,22 @@ async function* callOpenAIChat(config: ProviderConfig, messages: ChatMessage[], 
   }
 }
 
-async function* callOpenAIResponses(config: ProviderConfig, messages: ChatMessage[], signal: AbortSignal) {
+async function* callOpenAIResponses(
+  config: ProviderConfig,
+  messages: ChatMessage[],
+  signal: AbortSignal,
+  options?: { forceNonStream?: boolean },
+): AsyncGenerator<StreamChunk> {
   const base = normalizeBaseUrl(config.baseUrl, "https://api.openai.com/v1");
   const { system, chat } = splitSystem(messages);
   const effort = normalizeReasoningEffort(config.reasoningEffort);
+  const stream = options?.forceNonStream ? false : config.stream !== false;
   const body: Record<string, unknown> = {
     model: config.model,
     input: chat.map((m) => ({ role: m.role, content: m.content })),
     temperature: config.temperature,
     max_output_tokens: config.maxTokens,
-    stream: config.stream !== false,
+    stream,
   };
   if (system) body.instructions = system;
   applyOpenAIResponsesReasoning(body, effort);
@@ -379,14 +382,12 @@ async function* callOpenAIResponses(config: ProviderConfig, messages: ChatMessag
   }, "openai-responses");
 
   const contentType = res.headers.get("content-type")?.toLowerCase() ?? "";
-  if (body.stream === true && contentType.includes("text/event-stream")) {
+  if (stream && contentType.includes("text/event-stream")) {
     let emittedText = false;
     let emittedReasoning = false;
     let completedText = "";
     let completedReasoning = "";
     for await (const json of iterateSSE(res)) {
-      // Only consume full reasoning tokens. This proxy also mirrors the same
-      // content as reasoning_summary_text; using both duplicates the UI text.
       if (
         json?.type === "response.reasoning_text.delta" &&
         typeof json.delta === "string" &&
@@ -427,16 +428,22 @@ async function* callOpenAIResponses(config: ProviderConfig, messages: ChatMessag
   }
 }
 
-async function* callAnthropic(config: ProviderConfig, messages: ChatMessage[], signal: AbortSignal) {
+async function* callAnthropic(
+  config: ProviderConfig,
+  messages: ChatMessage[],
+  signal: AbortSignal,
+  options?: { forceNonStream?: boolean },
+): AsyncGenerator<StreamChunk> {
   const base = normalizeBaseUrl(config.baseUrl, "https://api.anthropic.com/v1");
   const { system, chat } = splitSystem(messages);
   const effort = normalizeReasoningEffort(config.reasoningEffort);
+  const stream = options?.forceNonStream ? false : config.stream !== false;
   const body: Record<string, unknown> = {
     model: config.model,
     messages: chat.map((m) => ({ role: m.role, content: m.content })),
     max_tokens: config.maxTokens ?? 4096,
     temperature: config.temperature,
-    stream: config.stream !== false,
+    stream,
   };
   if (system) body.system = system;
   applyAnthropicReasoning(body, effort);
@@ -448,7 +455,7 @@ async function* callAnthropic(config: ProviderConfig, messages: ChatMessage[], s
     signal,
   }, "anthropic");
 
-  if (body.stream === true) {
+  if (stream) {
     for await (const json of iterateSSE(res)) {
       const chunk = extractAnthropicChunk(json);
       if (chunk?.text) yield chunk;
@@ -473,10 +480,59 @@ async function* callProvider(
   config: ProviderConfig,
   messages: ChatMessage[],
   signal: AbortSignal,
+  options?: { forceNonStream?: boolean },
 ): AsyncGenerator<StreamChunk> {
-  if (config.provider === "anthropic") yield* callAnthropic(config, messages, signal);
-  else if (config.provider === "openai-responses") yield* callOpenAIResponses(config, messages, signal);
-  else yield* callOpenAIChat(config, messages, signal);
+  if (config.provider === "anthropic") yield* callAnthropic(config, messages, signal, options);
+  else if (config.provider === "openai-responses") yield* callOpenAIResponses(config, messages, signal, options);
+  else yield* callOpenAIChat(config, messages, signal, options);
+}
+
+async function collectProviderText(
+  config: ProviderConfig,
+  messages: ChatMessage[],
+  signal: AbortSignal,
+) {
+  let text = "";
+  let reasoning = "";
+  for await (const chunk of callProvider(config, messages, signal, { forceNonStream: true })) {
+    if (chunk.type === "text") text += chunk.text;
+    else reasoning += chunk.text;
+  }
+  return { text, reasoning };
+}
+
+function buildAgentSystemPrompt(workspaceRoot: string | null) {
+  return `你是学习助手，不是自动改代码机器人。
+
+你可以在需要时使用只读工具了解项目，但绝不能修改文件、执行危险命令或编造路径。
+
+工作区：${workspaceRoot || "（尚未绑定，可先 get_workspace_info）"}
+
+可用只读工具（需要时单独一行输出，格式必须严格）：
+TOOL_CALL get_workspace_info {}
+TOOL_CALL list_dir {"path":"."}
+TOOL_CALL read_file {"path":"相对路径","startLine":1,"endLine":120}
+TOOL_CALL search_text {"query":"关键词","path":".","maxResults":20}
+
+规则：
+1. 一次只调用一个工具。
+2. 工具结果返回后继续推理；信息足够时给出最终学习向回答。
+3. 最终回答不要包含 TOOL_CALL 行。
+4. 解释代码职责、相关文件、概念与练习建议；如需修改，只给建议代码，不要声称已写入磁盘。`;
+}
+
+function parseToolCall(text: string): ReadOnlyToolCall | null {
+  const match = text.match(/TOOL_CALL\s+([a-z_]+)\s+(\{[\s\S]*\})/i);
+  if (!match) return null;
+  const name = match[1] as ReadOnlyToolName;
+  if (!READ_ONLY_TOOL_NAMES.has(name)) return null;
+  try {
+    const args = JSON.parse(match[2]);
+    if (!args || typeof args !== "object" || Array.isArray(args)) return null;
+    return { name, arguments: args as Record<string, unknown> };
+  } catch {
+    return null;
+  }
 }
 
 export async function POST(req: NextRequest) {
@@ -493,6 +549,12 @@ export async function POST(req: NextRequest) {
   if (!Array.isArray(payload.messages) || payload.messages.length === 0) {
     return Response.json({ error: "Missing messages" }, { status: 400 });
   }
+
+  const agentEnabled = payload.agent?.enabled === true;
+  const maxToolCalls = Math.min(
+    MAX_AGENT_TOOL_CALLS,
+    Math.max(1, Number(payload.agent?.maxToolCalls) || MAX_AGENT_TOOL_CALLS),
+  );
 
   const stream = new ReadableStream({
     async start(controller) {
@@ -551,17 +613,131 @@ export async function POST(req: NextRequest) {
           }
         }
 
-        for await (const chunk of callProvider(payload.config, messages, req.signal)) {
-          if (!chunk.text) continue;
-          if (chunk.type === "reasoning") {
-            controller.enqueue(sse("reasoning", { text: chunk.text }));
-          } else {
-            controller.enqueue(sse("delta", { text: chunk.text }));
+        if (agentEnabled) {
+          const workspace = await loadWorkspaceConfig();
+          messages = [
+            { role: "system", content: buildAgentSystemPrompt(workspace?.root ?? null) },
+            ...messages,
+          ];
+
+          let toolCalls = 0;
+          let repeatedToolCalls = 0;
+          let previousToolSignature = "";
+          while (toolCalls < maxToolCalls) {
+            const { text, reasoning } = await collectProviderText(
+              payload.config,
+              messages,
+              req.signal,
+            );
+            if (reasoning) {
+              controller.enqueue(sse("reasoning", { text: reasoning }));
+            }
+
+            const toolCall = parseToolCall(text);
+            if (!toolCall) {
+              if (text) controller.enqueue(sse("delta", { text }));
+              break;
+            }
+
+            const toolSignature = `${toolCall.name}:${JSON.stringify(toolCall.arguments ?? {})}`;
+            repeatedToolCalls = toolSignature === previousToolSignature
+              ? repeatedToolCalls + 1
+              : 0;
+            previousToolSignature = toolSignature;
+            if (repeatedToolCalls >= 2) {
+              messages = [
+                ...messages,
+                { role: "assistant", content: text },
+                {
+                  role: "system",
+                  content: "你连续重复了同一个工具调用。请停止调用工具，直接基于已有结果给出最终回答，并说明仍缺少的信息。",
+                },
+              ];
+              const finalRound = await collectProviderText(payload.config, messages, req.signal);
+              if (finalRound.reasoning) controller.enqueue(sse("reasoning", { text: finalRound.reasoning }));
+              if (finalRound.text) controller.enqueue(sse("delta", { text: finalRound.text }));
+              break;
+            }
+
+            toolCalls += 1;
+            controller.enqueue(
+              sse("tool_call", {
+                id: `tool-${toolCalls}`,
+                name: toolCall.name,
+                arguments: toolCall.arguments ?? {},
+              }),
+            );
+
+            let result: unknown;
+            let ok = true;
+            try {
+              result = await executeReadOnlyTool(toolCall);
+            } catch (error) {
+              ok = false;
+              result = {
+                error: error instanceof Error ? error.message : String(error),
+              };
+            }
+
+            controller.enqueue(
+              sse("tool_result", {
+                id: `tool-${toolCalls}`,
+                name: toolCall.name,
+                ok,
+                result,
+              }),
+            );
+
+            messages = [
+              ...messages,
+              { role: "assistant", content: text },
+              {
+                role: "system",
+                content: `只读工具 ${toolCall.name} 结果：\n${JSON.stringify(result, null, 2)}\n\n请继续。若仍需工具，再次输出 TOOL_CALL；否则给出最终学习回答。`,
+              },
+            ];
+
+            if (toolCalls >= maxToolCalls) {
+              const finalMessages: ChatMessage[] = [
+                ...messages,
+                {
+                  role: "system",
+                  content: `你已达到本轮 ${maxToolCalls} 次只读工具调用上限。不要再输出 TOOL_CALL；请基于已有工具结果完成回答，并明确指出尚未核实的部分。`,
+                },
+              ];
+              const finalRound = await collectProviderText(payload.config, finalMessages, req.signal);
+              if (finalRound.reasoning) {
+                controller.enqueue(sse("reasoning", { text: finalRound.reasoning }));
+              }
+              const cleanText = finalRound.text.replace(/TOOL_CALL\s+[a-z_]+\s+\{[\s\S]*?\}/gi, "").trim();
+              if (cleanText) {
+                controller.enqueue(sse("delta", { text: cleanText }));
+              } else {
+                controller.enqueue(sse("delta", {
+                  text: `已达到 ${maxToolCalls} 次工具调用上限。请缩小问题范围后继续，或根据上方已读取的信息提出更具体的问题。`,
+                }));
+              }
+              break;
+            }
+          }
+        } else {
+          for await (const chunk of callProvider(payload.config, messages, req.signal)) {
+            if (!chunk.text) continue;
+            if (chunk.type === "reasoning") {
+              controller.enqueue(sse("reasoning", { text: chunk.text }));
+            } else {
+              controller.enqueue(sse("delta", { text: chunk.text }));
+            }
           }
         }
+
         controller.enqueue(sse("done", {}));
       } catch (error) {
-        controller.enqueue(sse("error", { message: error instanceof Error ? error.message : String(error) }));
+        controller.enqueue(
+          sse("error", {
+            message: error instanceof Error ? error.message : String(error),
+          }),
+        );
       } finally {
         controller.close();
       }

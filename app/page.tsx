@@ -1,6 +1,8 @@
 "use client";
 
 import { AssistantSidebar } from "@/components/assistant-sidebar";
+import { CodeLearningShell } from "@/components/code-learning-shell";
+import type { CodeLocation, CodeSelectionPayload } from "@/components/editor/code-workbench";
 import { Thread } from "@/components/thread";
 import { ThreadList } from "@/components/thread-list";
 import { ModelSelector, type ModelOption } from "@/components/model-selector";
@@ -25,6 +27,8 @@ import {
   useThreadRuntime,
   type ChatModelAdapter,
   type ChatModelRunOptions,
+  type ThreadAssistantMessagePart,
+  type ToolCallMessagePart,
   type ExportedMessageRepository,
   type ExportedMessageRepositoryItem,
   type ThreadHistoryAdapter,
@@ -35,6 +39,7 @@ import {
   BrainCircuit,
   ChevronRight,
   CircleHelp,
+  Code2,
   Copy,
   Eraser,
   Eye,
@@ -71,6 +76,7 @@ type ProviderConfig = {
   baseUrl: string;
   apiKey: string;
   model: string;
+  models: string[];
   temperature: number;
   maxTokens: number;
   stream: boolean;
@@ -88,6 +94,8 @@ type SideMode = "chat" | "settings" | null;
 type PendingSideQuote = {
   id: string;
   text: string;
+  /** Optional draft to put into the side composer input (not auto-sent). */
+  draftText?: string;
 };
 
 type ApiConnectionConfig = Pick<
@@ -96,6 +104,7 @@ type ApiConnectionConfig = Pick<
   | "baseUrl"
   | "apiKey"
   | "model"
+  | "models"
   | "temperature"
   | "maxTokens"
   | "stream"
@@ -131,12 +140,15 @@ const SIDE_MODEL_KEY = "study-assistant-ui:side-model:v1";
 const SIDE_THREAD_HISTORY_KEY = "study-assistant-ui:side-thread:v1";
 const REASONING_EFFORT_KEY = "study-assistant-ui:reasoning-effort:v1";
 const HISTORY_OPEN_KEY = "study-assistant-ui:history-open:v1";
+const WORKSPACE_MODE_KEY = "study-assistant-ui:workspace-mode:v1";
+const CODE_AGENT_KEY = "study-assistant-ui:code-agent:v1";
 
 const DEFAULT_SETTINGS: ProviderConfig = {
   provider: "openai-chat",
   baseUrl: "http://127.0.0.1:8095/v1",
   apiKey: "",
   model: "gpt-4o-mini",
+  models: ["gpt-4o-mini"],
   temperature: 0.2,
   maxTokens: 4096,
   stream: true,
@@ -149,10 +161,25 @@ const DEFAULT_SETTINGS: ProviderConfig = {
   webSearchMaxResults: 5,
 };
 
+const LEGACY_PLACEHOLDER_MODELS = new Set(["local-model"]);
+
+function normalizeModelList(value: unknown, currentModel: string) {
+  const values = Array.isArray(value) ? value : [];
+  return Array.from(
+    new Set(
+      [...values, currentModel]
+        .filter((item): item is string => typeof item === "string")
+        .map((item) => item.trim())
+        .filter((item) => Boolean(item) && !LEGACY_PLACEHOLDER_MODELS.has(item)),
+    ),
+  );
+}
+
 function parseSettings(value: string | null): ProviderConfig {
   if (!value) return DEFAULT_SETTINGS;
   try {
-    return { ...DEFAULT_SETTINGS, ...JSON.parse(value) };
+    const parsed = { ...DEFAULT_SETTINGS, ...JSON.parse(value) } as ProviderConfig;
+    return { ...parsed, models: normalizeModelList(parsed.models, parsed.model) };
   } catch {
     return DEFAULT_SETTINGS;
   }
@@ -207,6 +234,7 @@ function pickApiConnectionConfig(settings: ProviderConfig): ApiConnectionConfig 
     baseUrl: settings.baseUrl,
     apiKey: settings.apiKey,
     model: settings.model,
+    models: normalizeModelList(settings.models, settings.model),
     temperature: settings.temperature,
     maxTokens: settings.maxTokens,
     stream: settings.stream,
@@ -275,6 +303,7 @@ function normalizeApiConnectionConfig(
     baseUrl: stringValue(candidate.baseUrl, fallback.baseUrl),
     apiKey: stringValue(candidate.apiKey, fallback.apiKey),
     model: stringValue(candidate.model, fallback.model),
+    models: normalizeModelList(candidate.models, stringValue(candidate.model, fallback.model)),
     temperature: finiteNumber(candidate.temperature, fallback.temperature),
     maxTokens: finiteNumber(candidate.maxTokens, fallback.maxTokens),
     stream: typeof candidate.stream === "boolean" ? candidate.stream : fallback.stream,
@@ -434,7 +463,9 @@ type AppStreamUpdate =
   | { type: "delta"; text: string }
   | { type: "reasoning"; text: string }
   | { type: "search-started" }
-  | { type: "search-results"; results: WebSearchResult[] };
+  | { type: "search-results"; results: WebSearchResult[] }
+  | { type: "tool-call"; id: string; name: string; arguments: Record<string, unknown> }
+  | { type: "tool-result"; id: string; name: string; ok: boolean; result: unknown };
 
 function parseAppSSEFrame(frame: string): AppStreamUpdate | undefined {
   const event = frame.match(/^event:\s*(.+)$/m)?.[1]?.trim();
@@ -456,6 +487,25 @@ function parseAppSSEFrame(frame: string): AppStreamUpdate | undefined {
   }
   if (event === "search_results" && Array.isArray(json.results)) {
     return { type: "search-results", results: json.results as WebSearchResult[] };
+  }
+  if (event === "tool_call") {
+    return {
+      type: "tool-call",
+      id: String(json.id ?? `tool-${Date.now()}`),
+      name: String(json.name ?? "tool"),
+      arguments: (json.arguments && typeof json.arguments === "object")
+        ? json.arguments as Record<string, unknown>
+        : {},
+    };
+  }
+  if (event === "tool_result") {
+    return {
+      type: "tool-result",
+      id: String(json.id ?? `tool-${Date.now()}`),
+      name: String(json.name ?? "tool"),
+      ok: json.ok !== false,
+      result: json.result,
+    };
   }
   if (event === "error") throw new Error(String(json.message ?? "模型请求失败"));
   return undefined;
@@ -509,11 +559,22 @@ async function readAppSSE(
   }
 }
 
-async function* streamAppResponse(response: Response) {
+async function* streamAppResponse(response: Response): AsyncGenerator<{ content: ThreadAssistantMessagePart[] }> {
   let text = "";
   let reasoning = "";
   let statusText = "";
   let sources: WebSearchResult[] = [];
+  const toolOrder: string[] = [];
+  const tools = new Map<
+    string,
+    {
+      id: string;
+      name: string;
+      arguments: Record<string, unknown>;
+      result?: unknown;
+      isError?: boolean;
+    }
+  >();
 
   for await (const update of iterateAppSSE(response)) {
     if (update.type === "delta") {
@@ -523,10 +584,53 @@ async function* streamAppResponse(response: Response) {
       reasoning += update.text;
     } else if (update.type === "search-started") {
       statusText = "正在联网搜索…";
+    } else if (update.type === "tool-call") {
+      if (!tools.has(update.id)) toolOrder.push(update.id);
+      tools.set(update.id, {
+        id: update.id,
+        name: update.name,
+        arguments: update.arguments,
+      });
+      statusText = "";
+    } else if (update.type === "tool-result") {
+      const current = tools.get(update.id);
+      if (!current) toolOrder.push(update.id);
+      tools.set(update.id, {
+        id: update.id,
+        name: current?.name ?? update.name,
+        arguments: current?.arguments ?? {},
+        result: update.result,
+        isError: !update.ok,
+      });
+      statusText = "";
     } else {
       sources = update.results;
       statusText = `已找到 ${sources.length} 个网页来源，正在整理回答…`;
     }
+
+    const toolParts: ToolCallMessagePart[] = toolOrder.map((id) => {
+      const tool = tools.get(id)!;
+      const argsText = JSON.stringify(tool.arguments);
+      const args = JSON.parse(argsText) as ToolCallMessagePart["args"];
+      if (Object.prototype.hasOwnProperty.call(tool, "result")) {
+        return {
+          type: "tool-call",
+          toolCallId: tool.id,
+          toolName: tool.name,
+          args,
+          argsText,
+          result: tool.result as ToolCallMessagePart["result"],
+          isError: tool.isError,
+        };
+      }
+      return {
+        type: "tool-call",
+        toolCallId: tool.id,
+        toolName: tool.name,
+        args,
+        argsText,
+      };
+    });
 
     const sourceParts = sources.map((source, index) => ({
       type: "source" as const,
@@ -547,6 +651,7 @@ async function* streamAppResponse(response: Response) {
         ...(reasoning
           ? [{ type: "reasoning" as const, text: reasoning }]
           : []),
+        ...toolParts,
         ...(text || statusText
           ? [{ type: "text" as const, text: text || statusText }]
           : []),
@@ -557,13 +662,38 @@ async function* streamAppResponse(response: Response) {
 
   if (!text && !reasoning && sources.length) {
     yield {
-      content: sources.map((source, index) => ({
-        type: "source" as const,
-        sourceType: "url" as const,
-        id: source.id || `web-search-${index + 1}`,
-        url: source.url,
-        title: `[${index + 1}] ${source.title}`,
-      })),
+      content: [
+        ...toolOrder.map((id): ToolCallMessagePart => {
+          const tool = tools.get(id)!;
+          const argsText = JSON.stringify(tool.arguments);
+          const args = JSON.parse(argsText) as ToolCallMessagePart["args"];
+          if (Object.prototype.hasOwnProperty.call(tool, "result")) {
+            return {
+              type: "tool-call",
+              toolCallId: tool.id,
+              toolName: tool.name,
+              args,
+              argsText,
+              result: tool.result as ToolCallMessagePart["result"],
+              isError: tool.isError,
+            };
+          }
+          return {
+            type: "tool-call",
+            toolCallId: tool.id,
+            toolName: tool.name,
+            args,
+            argsText,
+          };
+        }),
+        ...sources.map((source, index) => ({
+          type: "source" as const,
+          sourceType: "url" as const,
+          id: source.id || `web-search-${index + 1}`,
+          url: source.url,
+          title: `[${index + 1}] ${source.title}`,
+        })),
+      ],
     };
   }
 }
@@ -606,11 +736,15 @@ function createHistoryAdapter(key: string): ThreadHistoryAdapter {
   };
 }
 
-function useStudyChatAdapter(settings: ProviderConfig): ChatModelAdapter {
+function useStudyChatAdapter(settings: ProviderConfig, agentEnabled: boolean): ChatModelAdapter {
   const settingsRef = useRef(settings);
+  const agentEnabledRef = useRef(agentEnabled);
   useEffect(() => {
     settingsRef.current = settings;
   }, [settings]);
+  useEffect(() => {
+    agentEnabledRef.current = agentEnabled;
+  }, [agentEnabled]);
 
   return useMemo<ChatModelAdapter>(
     () => ({
@@ -633,6 +767,10 @@ function useStudyChatAdapter(settings: ProviderConfig): ChatModelAdapter {
             config: normalizeProviderConfig(settingsRef.current),
             messages,
             search,
+            agent: {
+              enabled: agentEnabledRef.current,
+              maxToolCalls: 24,
+            },
           }),
           signal: options.abortSignal,
         });
@@ -944,19 +1082,9 @@ function SideWelcome() {
 }
 
 function getSideModelOptions(settings: ProviderConfig, sideModel: string): ModelOption[] {
-  const ids = [
-    settings.model,
-    sideModel,
-    "gpt-4o-mini",
-    "gpt-4.1-mini",
-    "gpt-4.1",
-    "claude-3-5-sonnet-latest",
-    "claude-3-5-haiku-latest",
-    "local-model",
-  ]
-    .map((id) => id.trim())
-    .filter(Boolean);
-  return Array.from(new Set(ids)).map((id) => ({
+  const ids = normalizeModelList(settings.models, settings.model);
+  if (sideModel.trim() && !ids.includes(sideModel.trim())) ids.push(sideModel.trim());
+  return ids.map((id) => ({
     id,
     name: id,
     description: id === settings.model ? "主聊天当前模型" : undefined,
@@ -990,6 +1118,9 @@ function SideChat({ open, setOpen, pendingQuote, contextText, settings, reasonin
         text: pendingQuote.text,
         messageId: pendingQuote.id,
       });
+      if (pendingQuote.draftText?.trim()) {
+        runtime.thread.composer.setText(pendingQuote.draftText.trim());
+      }
       onQuoteInjected(pendingQuote.id);
     });
     return () => cancelAnimationFrame(frame);
@@ -1146,7 +1277,9 @@ function SettingsSidePanel({
 
   const normalizeApiDraft = () => {
     if (!draft.baseUrl.trim()) throw new Error("请填写 Base URL");
-    if (!draft.model.trim()) throw new Error("请填写模型名称");
+    if (!draft.model.trim()) throw new Error("请填写当前模型名称");
+    const models = normalizeModelList(draft.models, draft.model);
+    if (!models.length) throw new Error("请至少填写一个模型名称");
     if (!Number.isFinite(draft.temperature) || draft.temperature < 0 || draft.temperature > 2) {
       throw new Error("Temperature 需要在 0 到 2 之间");
     }
@@ -1158,6 +1291,7 @@ function SettingsSidePanel({
       ...draft,
       baseUrl: draft.baseUrl.trim().replace(/\/+$/, ""),
       model: draft.model.trim(),
+      models,
     };
   };
 
@@ -1385,13 +1519,32 @@ function SettingsSidePanel({
             </label>
 
             <label className="settings-field">
-              <span>模型名称</span>
+              <span>当前模型</span>
               <Input
                 className="settings-input"
                 placeholder="gpt-4o-mini"
                 value={draft.model}
-                onChange={(e) => setDraft((prev) => ({ ...prev, model: e.target.value }))}
+                onChange={(event) => setDraft((previous) => ({
+                  ...previous,
+                  model: event.target.value,
+                }))}
               />
+            </label>
+
+            <label className="settings-field">
+              <span>此 API 可用模型（每行一个）</span>
+              <Textarea
+                className="settings-input min-h-28 resize-y font-mono text-xs leading-5"
+                placeholder={"gpt-4o-mini\ngpt-4.1\nQwen3.6-35b-a3b-nvfp4"}
+                value={draft.models.join("\n")}
+                onChange={(event) => setDraft((previous) => ({
+                  ...previous,
+                  models: normalizeModelList(event.target.value.split(/\r?\n|,/), previous.model),
+                }))}
+              />
+              <span className="text-[11px] font-normal leading-5 text-slate-400">
+                聊天模型下拉框只会显示这里保存的模型。
+              </span>
             </label>
           </div>
         </section>
@@ -1609,6 +1762,9 @@ function MainApp() {
   );
   const [sideMode, setSideMode] = useState<SideMode>(null);
   const [historyOpen, setHistoryOpen] = useState(true);
+  const [workspaceMode, setWorkspaceMode] = useState(false);
+  const [codeAgentEnabled, setCodeAgentEnabled] = useState(false);
+  const [openCodeLocation, setOpenCodeLocation] = useState<CodeLocation | null>(null);
   const [sideContextText, setSideContextText] = useState("");
   const [pendingSideQuote, setPendingSideQuote] = useState<PendingSideQuote | null>(null);
   const [sideResetTick, setSideResetTick] = useState(0);
@@ -1642,6 +1798,9 @@ function MainApp() {
       setHistoryOpen(true);
     }
 
+    setWorkspaceMode(localStorage.getItem(WORKSPACE_MODE_KEY) === "1");
+    setCodeAgentEnabled(localStorage.getItem(CODE_AGENT_KEY) === "1");
+
     // Migrate the earlier single-thread local history into assistant-ui's local thread list.
     const oldRepo = localStorage.getItem(HISTORY_KEY);
     const threadListKey = "study-assistant-ui:thread-list:threads";
@@ -1663,6 +1822,14 @@ function MainApp() {
   useEffect(() => {
     localStorage.setItem(HISTORY_OPEN_KEY, historyOpen ? "1" : "0");
   }, [historyOpen]);
+
+  useEffect(() => {
+    localStorage.setItem(WORKSPACE_MODE_KEY, workspaceMode ? "1" : "0");
+  }, [workspaceMode]);
+
+  useEffect(() => {
+    localStorage.setItem(CODE_AGENT_KEY, codeAgentEnabled ? "1" : "0");
+  }, [codeAgentEnabled]);
 
   const setReasoningEffortValue = useCallback((effort: ReasoningEffort) => {
     setReasoningEffort(effort);
@@ -1765,7 +1932,7 @@ function MainApp() {
     resetSideModelForConnectionChange();
   };
 
-  const adapter = useStudyChatAdapter(settings);
+  const adapter = useStudyChatAdapter(settings, codeAgentEnabled);
   const threadListAdapter = useMemo(
     () =>
       createLocalStorageAdapter({
@@ -1786,12 +1953,13 @@ function MainApp() {
   const mainModelOptions = useMemo(() => getSideModelOptions(settings, ""), [settings]);
   const apiProfileOptions = useMemo(() => getApiProfileOptions(profileStore), [profileStore]);
   const setMainModel = (model: string) => {
-    const next = { ...settings, model };
+    const models = normalizeModelList(settings.models, model);
+    const next = { ...settings, model, models };
     const nextStore: ApiProfileStore = {
       ...profileStore,
       profiles: profileStore.profiles.map((profile) =>
         profile.id === profileStore.activeId
-          ? { ...profile, config: { ...profile.config, model } }
+          ? { ...profile, config: { ...profile.config, model, models } }
           : profile,
       ),
     };
@@ -1807,6 +1975,47 @@ function MainApp() {
       text,
     });
     changeSideMode("chat");
+  };
+
+  const addWorkspaceContextToMain = (content: string) => {
+    try {
+      const composer = runtime.thread.composer;
+      const existing = composer.getState().text.trim();
+      composer.setText(existing ? `${existing}\n\n${content}` : content);
+    } catch {
+      void navigator.clipboard?.writeText(content);
+      window.alert("无法填入主聊天输入框，内容已复制到剪贴板。");
+    }
+  };
+
+  const askCodeFromEditor = (payload: CodeSelectionPayload) => {
+    const card = [
+      "```code-context",
+      `file: ${payload.path}`,
+      `lines: ${payload.startLine}-${payload.endLine}`,
+      `language: ${payload.language}`,
+      payload.content,
+      "```",
+    ].join("\n");
+    const prompt = payload.prompt?.trim();
+    // Auto-send only when user clicked "解释"; otherwise just stage into main composer.
+    const autoSend = Boolean(prompt);
+    const content = prompt ? `${prompt}\n\n${card}` : card;
+
+    try {
+      const composer = (runtime as any)?.thread?.composer;
+      if (composer?.setText) {
+        composer.setText(content);
+        if (autoSend && typeof composer.send === "function") {
+          composer.send();
+        }
+      } else {
+        void navigator.clipboard?.writeText(content);
+        window.alert(autoSend ? "已复制代码问题，请粘贴到主聊天发送。" : "已复制代码卡片，请粘贴到主聊天输入框。");
+      }
+    } catch {
+      window.alert("无法填入主聊天输入框，请手动粘贴代码上下文。");
+    }
   };
 
   const newSideSession = () => {
@@ -1896,6 +2105,32 @@ function MainApp() {
                 className="hidden max-w-48 justify-between rounded-full px-2 text-slate-600 md:flex"
                 contentClassName="z-[90]"
               />
+              <Button
+                variant={workspaceMode ? "secondary" : "ghost"}
+                size="sm"
+                className={`h-9 rounded-xl px-2.5 sm:px-3 ${workspaceMode ? "bg-indigo-50 text-indigo-700 hover:bg-indigo-100" : "text-slate-600 hover:bg-slate-100"}`}
+                type="button"
+                title={workspaceMode ? "退出代码学习模式" : "进入代码学习模式"}
+                aria-label={workspaceMode ? "退出代码学习模式" : "进入代码学习模式"}
+                aria-pressed={workspaceMode}
+                onClick={() => setWorkspaceMode((value) => !value)}
+              >
+                <Code2 size={15} /> <span className="hidden sm:inline">代码学习</span>
+              </Button>
+              {workspaceMode && (
+                <Button
+                  variant={codeAgentEnabled ? "secondary" : "ghost"}
+                  size="sm"
+                  className={`h-9 rounded-xl px-2.5 sm:px-3 ${codeAgentEnabled ? "bg-emerald-50 text-emerald-700 hover:bg-emerald-100" : "text-slate-600 hover:bg-slate-100"}`}
+                  type="button"
+                  title={codeAgentEnabled ? "关闭只读 Agent" : "开启只读 Agent"}
+                  aria-label={codeAgentEnabled ? "关闭只读 Agent" : "开启只读 Agent"}
+                  aria-pressed={codeAgentEnabled}
+                  onClick={() => setCodeAgentEnabled((value) => !value)}
+                >
+                  <BrainCircuit size={15} /> <span className="hidden sm:inline">只读Agent</span>
+                </Button>
+              )}
               <ClearMainButton />
               <Button
                 variant={sideMode === "chat" ? "secondary" : "ghost"}
@@ -1922,31 +2157,66 @@ function MainApp() {
             </div>
           </header>
 
-          <div className="study-thread-surface min-h-0 flex-1">
-            <Thread
-              onAskSide={askInSide}
-              components={{ Welcome: EmptyThread }}
-              composerExtras={<WebSearchToggle />}
-              modelSelector={
-                <ModelSelector
-                  models={mainModelOptions}
-                  value={settings.model}
-                  onValueChange={setMainModel}
-                  effort={reasoningEffort}
-                  onEffortChange={(effort) => {
-                    if (REASONING_EFFORTS.includes(effort as ReasoningEffort)) {
-                      setReasoningEffortValue(effort as ReasoningEffort);
+          <div className="study-thread-surface flex min-h-0 flex-1 flex-col overflow-hidden">
+            {workspaceMode ? (
+              <CodeLearningShell
+                onAskCode={askCodeFromEditor}
+                onAddWorkspaceContext={addWorkspaceContextToMain}
+                openRequest={openCodeLocation}
+                chat={
+                  <Thread
+                    onAskSide={askInSide}
+                    onOpenCode={setOpenCodeLocation}
+                    components={{ Welcome: EmptyThread }}
+                    composerExtras={<WebSearchToggle />}
+                    modelSelector={
+                      <ModelSelector
+                        models={mainModelOptions}
+                        value={settings.model}
+                        onValueChange={setMainModel}
+                        effort={reasoningEffort}
+                        onEffortChange={(effort) => {
+                          if (REASONING_EFFORTS.includes(effort as ReasoningEffort)) {
+                            setReasoningEffortValue(effort as ReasoningEffort);
+                          }
+                        }}
+                        searchable
+                        size="sm"
+                        variant="ghost"
+                        align="end"
+                        className="max-w-36 justify-between rounded-full px-2 text-slate-600 sm:max-w-44"
+                        contentClassName="z-[90]"
+                      />
                     }
-                  }}
-                  searchable
-                  size="sm"
-                  variant="ghost"
-                  align="end"
-                  className="max-w-36 justify-between rounded-full px-2 text-slate-600 sm:max-w-44"
-                  contentClassName="z-[90]"
-                />
-              }
-            />
+                  />
+                }
+              />
+            ) : (
+              <Thread
+                onAskSide={askInSide}
+                components={{ Welcome: EmptyThread }}
+                composerExtras={<WebSearchToggle />}
+                modelSelector={
+                  <ModelSelector
+                    models={mainModelOptions}
+                    value={settings.model}
+                    onValueChange={setMainModel}
+                    effort={reasoningEffort}
+                    onEffortChange={(effort) => {
+                      if (REASONING_EFFORTS.includes(effort as ReasoningEffort)) {
+                        setReasoningEffortValue(effort as ReasoningEffort);
+                      }
+                    }}
+                    searchable
+                    size="sm"
+                    variant="ghost"
+                    align="end"
+                    className="max-w-36 justify-between rounded-full px-2 text-slate-600 sm:max-w-44"
+                    contentClassName="z-[90]"
+                  />
+                }
+              />
+            )}
           </div>
         </main>
         </AssistantSidebar>
