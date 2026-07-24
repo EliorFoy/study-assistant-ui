@@ -16,6 +16,7 @@ export const runtime = "nodejs";
 
 type ProviderKind = "openai-chat" | "openai-responses" | "anthropic";
 type ReasoningEffort = "none" | "low" | "medium" | "high";
+type ReasoningProtocol = "auto" | "openai" | "chat-template" | "disabled";
 
 type StreamChunk =
   | { type: "text"; text: string }
@@ -37,6 +38,7 @@ type ProviderConfig = {
   anthropicVersion?: string;
   headers?: Record<string, string>;
   reasoningEffort?: ReasoningEffort;
+  reasoningProtocol?: ReasoningProtocol;
 };
 
 type ChatRequest = {
@@ -51,6 +53,7 @@ type ChatRequest = {
 
 const encoder = new TextEncoder();
 const MAX_AGENT_TOOL_CALLS = 32;
+const PROVIDER_TIMEOUT_MS = 120_000;
 
 const READ_ONLY_TOOL_NAMES = new Set<ReadOnlyToolName>([
   "list_dir",
@@ -144,10 +147,6 @@ function providerStreamError(json: any) {
     return JSON.stringify(error);
   }
   if (json?.type === "response.failed") return "模型响应失败";
-  if (json?.type === "response.incomplete") {
-    const reason = json?.response?.incomplete_details?.reason;
-    return reason ? `模型响应未完整完成：${reason}` : "模型响应未完整完成";
-  }
   if (json?.type === "error") return String(json?.message ?? "模型流返回错误");
   return "";
 }
@@ -186,9 +185,16 @@ async function* iterateSSE(res: Response) {
 
 async function fetchProvider(url: string, init: RequestInit, kind: ProviderKind) {
   let res: Response;
+  const timeoutSignal = AbortSignal.timeout(PROVIDER_TIMEOUT_MS);
+  const requestSignal = init.signal
+    ? AbortSignal.any([init.signal, timeoutSignal])
+    : timeoutSignal;
   try {
-    res = await fetch(url, init);
+    res = await fetch(url, { ...init, signal: requestSignal });
   } catch (error) {
+    if (timeoutSignal.aborted && !init.signal?.aborted) {
+      throw new Error(`${kind} 请求 ${url} 超时（${PROVIDER_TIMEOUT_MS / 1000} 秒）。上游模型没有及时返回响应，请检查模型名称、服务负载或 API 网关。`);
+    }
     const message = error instanceof Error ? error.message : String(error);
     throw new Error(`${kind} 请求 ${url} 失败：${message}`);
   }
@@ -241,24 +247,34 @@ function normalizeReasoningEffort(value: unknown): ReasoningEffort {
   return "none";
 }
 
-function applyOpenAIChatReasoning(body: Record<string, unknown>, effort: ReasoningEffort) {
-  body.chat_template_kwargs = {
-    enable_thinking: effort !== "none",
-  };
-  if (effort !== "none") {
-    body.reasoning_effort = effort;
+function normalizeReasoningProtocol(value: unknown): ReasoningProtocol {
+  if (value === "openai" || value === "chat-template" || value === "disabled" || value === "auto") {
+    return value;
   }
+  return "auto";
+}
+
+function inferReasoningProtocol(config: ProviderConfig): Exclude<ReasoningProtocol, "auto"> {
+  const configured = normalizeReasoningProtocol(config.reasoningProtocol);
+  if (configured !== "auto") return configured;
+
+  const fingerprint = `${config.baseUrl || ""} ${config.model || ""}`.toLowerCase();
+  // Qwen/vLLM and most local OpenAI-compatible gateways expose thinking through
+  // the tokenizer chat template rather than OpenAI's reasoning_effort field.
+  if (
+    /qwen|vllm|ollama|lmstudio|llama\.cpp|llamacpp|localhost|127\.0\.0\.1|0\.0\.0\.0/.test(fingerprint)
+  ) {
+    return "chat-template";
+  }
+  return "openai";
 }
 
 function applyOpenAIResponsesReasoning(body: Record<string, unknown>, effort: ReasoningEffort) {
-  body.reasoning = { effort };
+  if (effort !== "none") body.reasoning = { effort };
 }
 
 function applyAnthropicReasoning(body: Record<string, unknown>, effort: ReasoningEffort) {
-  if (effort === "none") {
-    body.thinking = { type: "disabled" };
-    return;
-  }
+  if (effort === "none") return;
   const budgets: Record<Exclude<ReasoningEffort, "none">, number> = {
     low: 1024,
     medium: 4096,
@@ -269,6 +285,103 @@ function applyAnthropicReasoning(body: Record<string, unknown>, effort: Reasonin
     budget_tokens: budgets[effort],
   };
 }
+
+function isUnsupportedRequestParameter(error: unknown) {
+  const message = error instanceof Error ? error.message.toLowerCase() : String(error).toLowerCase();
+  return (
+    message.includes("reasoning_effort") ||
+    message.includes("chat_template_kwargs") ||
+    message.includes("enable_thinking") ||
+    message.includes("max_tokens") ||
+    message.includes("max_completion_tokens") ||
+    message.includes("temperature") ||
+    message.includes("unknown field") ||
+    message.includes("unknown parameter") ||
+    message.includes("unsupported parameter") ||
+    message.includes("extra inputs are not permitted") ||
+    message.includes("unrecognized request argument") ||
+    message.includes("unexpected keyword")
+  );
+}
+
+function buildOpenAIChatBodies(
+  baseBody: Record<string, unknown>,
+  effort: ReasoningEffort,
+  maxTokens: number | undefined,
+  protocol: Exclude<ReasoningProtocol, "auto">,
+) {
+  const generationBases: Array<Record<string, unknown>> = [{ ...baseBody }];
+  if (Object.prototype.hasOwnProperty.call(baseBody, "temperature")) {
+    const withoutTemperature = { ...baseBody };
+    delete withoutTemperature.temperature;
+    generationBases.push(withoutTemperature);
+  }
+  const tokenVariants: Array<Record<string, unknown>> = generationBases.flatMap((generationBase) =>
+    maxTokens && maxTokens > 0
+      ? [
+          { ...generationBase, max_tokens: maxTokens },
+          { ...generationBase, max_completion_tokens: maxTokens },
+          { ...generationBase },
+        ]
+      : [{ ...generationBase }],
+  );
+
+  const reasoningVariants: Array<Record<string, unknown>> = protocol === "disabled"
+    ? [{}]
+    : protocol === "openai"
+      ? (effort === "none" ? [{}] : [{ reasoning_effort: effort }, {}])
+      : (effort === "none"
+        ? [{ chat_template_kwargs: { enable_thinking: false } }, {}]
+        : [
+            { chat_template_kwargs: { enable_thinking: true, reasoning_effort: effort } },
+            { chat_template_kwargs: { enable_thinking: true } },
+            {},
+          ]);
+
+  const seen = new Set<string>();
+  return tokenVariants.flatMap((tokenBody) =>
+    reasoningVariants.flatMap((reasoningBody) => {
+      const body = { ...tokenBody, ...reasoningBody };
+      const key = JSON.stringify(body);
+      if (seen.has(key)) return [];
+      seen.add(key);
+      return [body];
+    }),
+  );
+}
+
+async function fetchOpenAIChatCompatible(
+  base: string,
+  config: ProviderConfig,
+  baseBody: Record<string, unknown>,
+  effort: ReasoningEffort,
+  signal: AbortSignal,
+) {
+  const bodies = buildOpenAIChatBodies(
+    baseBody,
+    effort,
+    config.maxTokens,
+    inferReasoningProtocol(config),
+  );
+  let lastError: unknown;
+  for (let index = 0; index < bodies.length; index += 1) {
+    try {
+      return await fetchProvider(endpoint(base, "chat/completions"), {
+        method: "POST",
+        headers: openAIHeaders(config),
+        body: JSON.stringify(bodies[index]),
+        signal,
+      }, "openai-chat");
+    } catch (error) {
+      lastError = error;
+      if (!isUnsupportedRequestParameter(error) || index === bodies.length - 1) {
+        throw error;
+      }
+    }
+  }
+  throw lastError instanceof Error ? lastError : new Error("Chat Completions 请求失败");
+}
+
 
 function extractResponseText(json: any) {
   if (typeof json?.output_text === "string") return json.output_text;
@@ -303,35 +416,100 @@ function extractOpenAIChatReasoning(json: any) {
   return "";
 }
 
+function extractThinkMarkup(text: string) {
+  const reasoning: string[] = [];
+  const visible = text.replace(/<think>([\s\S]*?)<\/think>/gi, (_, content: string) => {
+    reasoning.push(content);
+    return "";
+  });
+  return { reasoning: reasoning.join(""), text: visible };
+}
+
+function partialTokenSuffixLength(value: string, token: string) {
+  const max = Math.min(value.length, token.length - 1);
+  for (let length = max; length > 0; length -= 1) {
+    if (token.startsWith(value.slice(-length))) return length;
+  }
+  return 0;
+}
+
+function drainThinkMarkup(
+  state: { buffer: string; inside: boolean },
+  incoming: string,
+  flush = false,
+) {
+  state.buffer += incoming;
+  const chunks: StreamChunk[] = [];
+  const open = "<think>";
+  const close = "</think>";
+
+  while (state.buffer) {
+    const token = state.inside ? close : open;
+    const match = state.buffer.toLowerCase().indexOf(token);
+    if (match >= 0) {
+      const content = state.buffer.slice(0, match);
+      if (content) chunks.push({ type: state.inside ? "reasoning" : "text", text: content });
+      state.buffer = state.buffer.slice(match + token.length);
+      state.inside = !state.inside;
+      continue;
+    }
+
+    if (flush) {
+      chunks.push({ type: state.inside ? "reasoning" : "text", text: state.buffer });
+      state.buffer = "";
+      break;
+    }
+
+    const keep = partialTokenSuffixLength(state.buffer.toLowerCase(), token);
+    const safeLength = state.buffer.length - keep;
+    if (safeLength > 0) {
+      chunks.push({
+        type: state.inside ? "reasoning" : "text",
+        text: state.buffer.slice(0, safeLength),
+      });
+      state.buffer = state.buffer.slice(safeLength);
+    }
+    break;
+  }
+
+  return chunks;
+}
+
 async function* callOpenAIChat(
   config: ProviderConfig,
   messages: ChatMessage[],
   signal: AbortSignal,
-  options?: { forceNonStream?: boolean },
+  options?: { forceNonStream?: boolean; continuationDepth?: number },
 ): AsyncGenerator<StreamChunk> {
   const base = normalizeBaseUrl(config.baseUrl, "https://api.openai.com/v1");
   const { system, chat } = splitSystem(messages);
   const effort = normalizeReasoningEffort(config.reasoningEffort);
   const stream = options?.forceNonStream ? false : config.stream !== false;
-  const body: Record<string, unknown> = {
+  const continuationDepth = options?.continuationDepth ?? 0;
+  const baseBody: Record<string, unknown> = {
     model: config.model,
     messages: system ? [{ role: "system" as const, content: system }, ...chat] : chat,
     temperature: config.temperature,
-    max_tokens: config.maxTokens,
     stream,
   };
-  applyOpenAIChatReasoning(body, effort);
-  const res = await fetchProvider(endpoint(base, "chat/completions"), {
-    method: "POST",
-    headers: openAIHeaders(config),
-    body: JSON.stringify(body),
+  const res = await fetchOpenAIChatCompatible(
+    base,
+    config,
+    baseBody,
+    effort,
     signal,
-  }, "openai-chat");
+  );
 
   if (stream) {
+    const thinkState = { buffer: "", inside: false };
+    let warnedByLength = false;
+    let generatedText = "";
     for await (const json of iterateSSE(res)) {
       const delta = extractOpenAIChatDelta(json);
-      if (delta) yield { type: "text", text: delta } satisfies StreamChunk;
+      if (delta) {
+        generatedText += delta;
+        for (const chunk of drainThinkMarkup(thinkState, delta)) yield chunk;
+      }
       const choiceDelta = json?.choices?.[0]?.delta;
       const streamingReasoning = [
         choiceDelta?.reasoning,
@@ -341,16 +519,59 @@ async function* callOpenAIChat(
       if (typeof streamingReasoning === "string") {
         yield { type: "reasoning", text: streamingReasoning } satisfies StreamChunk;
       }
+      const finishReason = json?.choices?.[0]?.finish_reason;
+      if (finishReason === "length") {
+        warnedByLength = true;
+      }
+    }
+    for (const chunk of drainThinkMarkup(thinkState, "", true)) yield chunk;
+    if (warnedByLength && continuationDepth < 1 && generatedText.trim()) {
+      yield* callOpenAIChat(
+        config,
+        [
+          ...messages,
+          { role: "assistant", content: generatedText },
+          { role: "user", content: "请从刚才中断的位置继续完成回答，不要重复已经输出的内容。" },
+        ],
+        signal,
+        { forceNonStream: true, continuationDepth: continuationDepth + 1 },
+      );
+    } else if (warnedByLength) {
+      yield {
+        type: "text",
+        text: "\n\n> ⚠️ 上游模型因输出长度限制停止生成。已保留当前内容；可关闭本应用的长度限制或提高服务自身的输出上限后重试。",
+      } satisfies StreamChunk;
     }
   } else {
     const json = await res.json();
     const content = json?.choices?.[0]?.message?.content;
     const reasoning = extractOpenAIChatReasoning(json);
     if (reasoning) yield { type: "reasoning", text: reasoning } satisfies StreamChunk;
-    const text = Array.isArray(content)
+    const rawText = Array.isArray(content)
       ? content.map((part: any) => (typeof part === "string" ? part : part?.text ?? "")).join("")
       : content ?? "";
-    if (text) yield { type: "text", text } satisfies StreamChunk;
+    const markup = extractThinkMarkup(String(rawText));
+    if (markup.reasoning) yield { type: "reasoning", text: markup.reasoning } satisfies StreamChunk;
+    if (markup.text) yield { type: "text", text: markup.text } satisfies StreamChunk;
+    if (json?.choices?.[0]?.finish_reason === "length") {
+      if (continuationDepth < 1 && markup.text.trim()) {
+        yield* callOpenAIChat(
+          config,
+          [
+            ...messages,
+            { role: "assistant", content: markup.text },
+            { role: "user", content: "请从刚才中断的位置继续完成回答，不要重复已经输出的内容。" },
+          ],
+          signal,
+          { forceNonStream: true, continuationDepth: continuationDepth + 1 },
+        );
+      } else {
+        yield {
+          type: "text",
+          text: "\n\n> ⚠️ 上游模型因输出长度限制停止生成。已保留当前内容；可关闭本应用的长度限制或提高服务自身的输出上限后重试。",
+        } satisfies StreamChunk;
+      }
+    }
   }
 }
 
@@ -368,9 +589,9 @@ async function* callOpenAIResponses(
     model: config.model,
     input: chat.map((m) => ({ role: m.role, content: m.content })),
     temperature: config.temperature,
-    max_output_tokens: config.maxTokens,
     stream,
   };
+  if (config.maxTokens && config.maxTokens > 0) body.max_output_tokens = config.maxTokens;
   if (system) body.instructions = system;
   applyOpenAIResponsesReasoning(body, effort);
 
@@ -387,6 +608,7 @@ async function* callOpenAIResponses(
     let emittedReasoning = false;
     let completedText = "";
     let completedReasoning = "";
+    let incompleteReason = "";
     for await (const json of iterateSSE(res)) {
       if (
         json?.type === "response.reasoning_text.delta" &&
@@ -405,9 +627,12 @@ async function* callOpenAIResponses(
           yield chunk;
         }
       }
-      if (json?.type === "response.completed") {
+      if (json?.type === "response.completed" || json?.type === "response.incomplete") {
         completedText = extractResponseText(json.response);
         completedReasoning = extractResponseReasoning(json.response);
+        if (json?.type === "response.incomplete") {
+          incompleteReason = String(json?.response?.incomplete_details?.reason || "unknown");
+        }
       }
     }
     if (!emittedReasoning && completedReasoning) {
@@ -418,12 +643,25 @@ async function* callOpenAIResponses(
     } else if (!emittedText && !emittedReasoning && !completedReasoning) {
       throw new Error("OpenAI Responses 上游完成了请求，但没有返回可显示文本");
     }
+    if (incompleteReason) {
+      yield {
+        type: "text",
+        text: `\n\n> ⚠️ 上游 Responses 返回未完整状态：${incompleteReason}。已保留当前生成内容；可关闭本应用的长度限制或提高服务端限制后重试。`,
+      } satisfies StreamChunk;
+    }
   } else {
     const json = await res.json();
     const reasoning = extractResponseReasoning(json);
     const text = extractResponseText(json);
     if (reasoning) yield { type: "reasoning", text: reasoning } satisfies StreamChunk;
     if (text) yield { type: "text", text } satisfies StreamChunk;
+    const incompleteReason = json?.incomplete_details?.reason ?? json?.response?.incomplete_details?.reason;
+    if (incompleteReason) {
+      yield {
+        type: "text",
+        text: `\n\n> ⚠️ 上游 Responses 返回未完整状态：${String(incompleteReason)}。已保留当前生成内容；可关闭本应用的长度限制或提高服务端限制后重试。`,
+      } satisfies StreamChunk;
+    }
     if (!text && !reasoning) throw new Error("OpenAI Responses 上游没有返回可显示文本");
   }
 }
@@ -441,7 +679,7 @@ async function* callAnthropic(
   const body: Record<string, unknown> = {
     model: config.model,
     messages: chat.map((m) => ({ role: m.role, content: m.content })),
-    max_tokens: config.maxTokens ?? 4096,
+    max_tokens: config.maxTokens && config.maxTokens > 0 ? config.maxTokens : 8192,
     temperature: config.temperature,
     stream,
   };
@@ -456,9 +694,19 @@ async function* callAnthropic(
   }, "anthropic");
 
   if (stream) {
+    let stoppedByLength = false;
     for await (const json of iterateSSE(res)) {
       const chunk = extractAnthropicChunk(json);
       if (chunk?.text) yield chunk;
+      if (json?.type === "message_delta" && json?.delta?.stop_reason === "max_tokens") {
+        stoppedByLength = true;
+      }
+    }
+    if (stoppedByLength) {
+      yield {
+        type: "text",
+        text: "\n\n> ⚠️ 上游 Anthropic 服务达到 max_tokens 后停止生成。已保留当前内容；可提高最大输出 tokens 后重试。",
+      } satisfies StreamChunk;
     }
   } else {
     const json = await res.json();
@@ -473,6 +721,12 @@ async function* callAnthropic(
       .join("");
     if (reasoning) yield { type: "reasoning", text: reasoning } satisfies StreamChunk;
     if (text) yield { type: "text", text } satisfies StreamChunk;
+    if (json?.stop_reason === "max_tokens") {
+      yield {
+        type: "text",
+        text: "\n\n> ⚠️ 上游 Anthropic 服务达到 max_tokens 后停止生成。已保留当前内容；可提高最大输出 tokens 后重试。",
+      } satisfies StreamChunk;
+    }
   }
 }
 
@@ -487,18 +741,53 @@ async function* callProvider(
   else yield* callOpenAIChat(config, messages, signal, options);
 }
 
-async function collectProviderText(
+function normalizeAgentPrefix(text: string) {
+  return text
+    .trimStart()
+    .replace(/^```(?:json|text)?\s*/i, "")
+    .trimStart();
+}
+
+async function runAgentRound(
   config: ProviderConfig,
   messages: ChatMessage[],
   signal: AbortSignal,
+  emit: (chunk: StreamChunk) => void,
 ) {
   let text = "";
-  let reasoning = "";
-  for await (const chunk of callProvider(config, messages, signal, { forceNonStream: true })) {
-    if (chunk.type === "text") text += chunk.text;
-    else reasoning += chunk.text;
+  let mode: "pending" | "tool" | "answer" = "pending";
+
+  for await (const chunk of callProvider(config, messages, signal)) {
+    if (!chunk.text) continue;
+    if (chunk.type === "reasoning") {
+      emit(chunk);
+      continue;
+    }
+
+    text += chunk.text;
+    if (mode === "answer") {
+      emit(chunk);
+      continue;
+    }
+
+    const prefix = normalizeAgentPrefix(text).toUpperCase();
+    if (!prefix || "TOOL_CALL".startsWith(prefix)) continue;
+    if (prefix.startsWith("TOOL_CALL")) {
+      mode = "tool";
+      continue;
+    }
+
+    mode = "answer";
+    emit({ type: "text", text });
   }
-  return { text, reasoning };
+
+  const toolCall = mode === "tool" || mode === "pending"
+    ? parseToolCall(text)
+    : null;
+  if (!toolCall && mode !== "answer" && text) {
+    emit({ type: "text", text });
+  }
+  return { text, toolCall };
 }
 
 function buildAgentSystemPrompt(workspaceRoot: string | null) {
@@ -624,18 +913,18 @@ export async function POST(req: NextRequest) {
           let repeatedToolCalls = 0;
           let previousToolSignature = "";
           while (toolCalls < maxToolCalls) {
-            const { text, reasoning } = await collectProviderText(
+            const round = await runAgentRound(
               payload.config,
               messages,
               req.signal,
+              (chunk) => controller.enqueue(
+                chunk.type === "reasoning"
+                  ? sse("reasoning", { text: chunk.text })
+                  : sse("delta", { text: chunk.text }),
+              ),
             );
-            if (reasoning) {
-              controller.enqueue(sse("reasoning", { text: reasoning }));
-            }
-
-            const toolCall = parseToolCall(text);
+            const { text, toolCall } = round;
             if (!toolCall) {
-              if (text) controller.enqueue(sse("delta", { text }));
               break;
             }
 
@@ -653,9 +942,21 @@ export async function POST(req: NextRequest) {
                   content: "你连续重复了同一个工具调用。请停止调用工具，直接基于已有结果给出最终回答，并说明仍缺少的信息。",
                 },
               ];
-              const finalRound = await collectProviderText(payload.config, messages, req.signal);
-              if (finalRound.reasoning) controller.enqueue(sse("reasoning", { text: finalRound.reasoning }));
-              if (finalRound.text) controller.enqueue(sse("delta", { text: finalRound.text }));
+              const finalRound = await runAgentRound(
+                payload.config,
+                messages,
+                req.signal,
+                (chunk) => controller.enqueue(
+                  chunk.type === "reasoning"
+                    ? sse("reasoning", { text: chunk.text })
+                    : sse("delta", { text: chunk.text }),
+                ),
+              );
+              if (finalRound.toolCall) {
+                controller.enqueue(sse("delta", {
+                  text: "模型重复请求了同一个工具，已停止工具循环。请缩小问题范围后重试。",
+                }));
+              }
               break;
             }
 
@@ -705,14 +1006,17 @@ export async function POST(req: NextRequest) {
                   content: `你已达到本轮 ${maxToolCalls} 次只读工具调用上限。不要再输出 TOOL_CALL；请基于已有工具结果完成回答，并明确指出尚未核实的部分。`,
                 },
               ];
-              const finalRound = await collectProviderText(payload.config, finalMessages, req.signal);
-              if (finalRound.reasoning) {
-                controller.enqueue(sse("reasoning", { text: finalRound.reasoning }));
-              }
-              const cleanText = finalRound.text.replace(/TOOL_CALL\s+[a-z_]+\s+\{[\s\S]*?\}/gi, "").trim();
-              if (cleanText) {
-                controller.enqueue(sse("delta", { text: cleanText }));
-              } else {
+              const finalRound = await runAgentRound(
+                payload.config,
+                finalMessages,
+                req.signal,
+                (chunk) => controller.enqueue(
+                  chunk.type === "reasoning"
+                    ? sse("reasoning", { text: chunk.text })
+                    : sse("delta", { text: chunk.text }),
+                ),
+              );
+              if (finalRound.toolCall) {
                 controller.enqueue(sse("delta", {
                   text: `已达到 ${maxToolCalls} 次工具调用上限。请缩小问题范围后继续，或根据上方已读取的信息提出更具体的问题。`,
                 }));

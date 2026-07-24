@@ -53,6 +53,7 @@ import {
   DownloadIcon,
   ExternalLinkIcon,
   FileCode2Icon,
+  FolderTreeIcon,
   MessageSquarePlusIcon,
   MicIcon,
   MoreHorizontalIcon,
@@ -327,6 +328,113 @@ const ThreadSuggestionItem: FC = () => {
   );
 };
 
+type WorkspaceQuote =
+  | { type: "file"; path: string; language: string; content: string }
+  | { type: "directory"; path: string; content: string };
+
+const WORKSPACE_FILE_QUOTE_PATTERN = /^```workspace-file\r?\nfile:\s*([^\r\n]+)\r?\nlanguage:\s*([^\r\n]+)\r?\n([\s\S]*?)\r?\n```$/;
+const WORKSPACE_DIRECTORY_QUOTE_PATTERN = /^```workspace-directory\r?\ndirectory:\s*([^\r\n]+)\r?\n([\s\S]*?)\r?\n```$/;
+
+function parseWorkspaceQuote(text: string): WorkspaceQuote | null {
+  const file = text.match(WORKSPACE_FILE_QUOTE_PATTERN);
+  if (file) {
+    return { type: "file", path: file[1], language: file[2], content: file[3] };
+  }
+  const directory = text.match(WORKSPACE_DIRECTORY_QUOTE_PATTERN);
+  if (directory) {
+    return { type: "directory", path: directory[1], content: directory[2] };
+  }
+  return null;
+}
+
+const ComposerQuoteCard: FC = () => {
+  const quoteText = useAuiState((state) => state.composer.quote?.text ?? "");
+  const workspace = parseWorkspaceQuote(quoteText);
+
+  return (
+    <ComposerPrimitive.Quote
+      className={cn(
+        "mx-1 flex items-start gap-2 rounded-xl border px-3 py-2 text-sm",
+        workspace
+          ? "border-indigo-100 bg-indigo-50/80 text-slate-700"
+          : "border-blue-100 bg-blue-50/80 text-slate-700",
+      )}
+    >
+      {workspace?.type === "directory" ? (
+        <FolderTreeIcon className="mt-0.5 size-4 shrink-0 text-indigo-600" />
+      ) : workspace?.type === "file" ? (
+        <FileCode2Icon className="mt-0.5 size-4 shrink-0 text-indigo-600" />
+      ) : (
+        <MessageSquarePlusIcon className="mt-0.5 size-4 shrink-0 text-blue-600" />
+      )}
+      <div className="min-w-0 flex-1">
+        <div className={cn("mb-0.5 text-[11px] font-medium", workspace ? "text-indigo-700" : "text-blue-700")}>
+          {workspace
+            ? workspace.type === "file"
+              ? "已引用工作区文件"
+              : "已引用工作区目录"
+            : "已引用回复片段"}
+        </div>
+        {workspace ? (
+          <>
+            <div className="truncate text-xs font-medium text-slate-700" title={workspace.path}>
+              {workspace.path}
+            </div>
+            <div className="mt-0.5 line-clamp-2 whitespace-pre-wrap break-words font-mono text-[11px] leading-4 text-slate-500">
+              {workspace.content || "（空内容）"}
+            </div>
+          </>
+        ) : (
+          <ComposerPrimitive.QuoteText className="line-clamp-3 whitespace-pre-wrap break-words text-xs leading-5" />
+        )}
+      </div>
+      <ComposerPrimitive.QuoteDismiss
+        render={
+          <Button
+            variant="ghost"
+            size="icon-xs"
+            className={cn("-me-1 -mt-1 text-slate-500", workspace ? "hover:bg-indigo-100" : "hover:bg-blue-100")}
+            aria-label="移除引用"
+            title="移除引用"
+          />
+        }
+      >
+        <XIcon className="size-3.5" />
+      </ComposerPrimitive.QuoteDismiss>
+    </ComposerPrimitive.Quote>
+  );
+};
+
+const SentQuoteCard: FC<{ text: string }> = ({ text }) => {
+  const workspace = parseWorkspaceQuote(text);
+  if (!workspace) {
+    return (
+      <blockquote className="mb-2 border-s-2 border-white/50 ps-2.5 text-xs leading-5 text-blue-50">
+        <span className="mb-0.5 block font-medium text-white">引用的回复</span>
+        <span className="line-clamp-4 whitespace-pre-wrap break-words">{text}</span>
+      </blockquote>
+    );
+  }
+
+  const Icon = workspace.type === "file" ? FileCode2Icon : FolderTreeIcon;
+  return (
+    <div className="mb-2 overflow-hidden rounded-xl border border-white/20 bg-slate-950/30 text-left text-blue-50">
+      <div className="flex items-center gap-2 border-b border-white/10 px-3 py-2">
+        <Icon className="size-3.5 shrink-0 text-blue-200" />
+        <span className="min-w-0 flex-1 truncate text-xs font-medium text-white" title={workspace.path}>
+          {workspace.path}
+        </span>
+        <span className="shrink-0 text-[10px] text-blue-200">
+          {workspace.type === "file" ? workspace.language : "目录"}
+        </span>
+      </div>
+      <pre className="line-clamp-5 whitespace-pre-wrap break-words px-3 py-2 font-mono text-[11px] leading-4 text-blue-50">
+        {workspace.content || "（空内容）"}
+      </pre>
+    </div>
+  );
+};
+
 const Composer: FC = () => {
   return (
     <ComposerPrimitive.Root className="aui-composer-root relative flex w-full flex-col">
@@ -338,28 +446,7 @@ const Composer: FC = () => {
           />
         }
       >
-        <ComposerPrimitive.Quote className="mx-1 flex items-start gap-2 rounded-xl border border-blue-100 bg-blue-50/80 px-3 py-2 text-sm text-slate-700">
-          <MessageSquarePlusIcon className="mt-0.5 size-4 shrink-0 text-blue-600" />
-          <div className="min-w-0 flex-1">
-            <div className="mb-0.5 text-[11px] font-medium text-blue-700">
-              已引用回复片段
-            </div>
-            <ComposerPrimitive.QuoteText className="line-clamp-3 whitespace-pre-wrap break-words text-xs leading-5" />
-          </div>
-          <ComposerPrimitive.QuoteDismiss
-            render={
-              <Button
-                variant="ghost"
-                size="icon-xs"
-                className="-me-1 -mt-1 text-slate-500 hover:bg-blue-100"
-                aria-label="移除引用"
-                title="移除引用"
-              />
-            }
-          >
-            <XIcon className="size-3.5" />
-          </ComposerPrimitive.QuoteDismiss>
-        </ComposerPrimitive.Quote>
+        <ComposerQuoteCard />
         <ComposerAttachments />
         <ComposerPrimitive.Input
           placeholder="输入你的学习问题…"
@@ -506,7 +593,7 @@ const AssistantMessage: FC = () => {
                 }
                 const running = part.status.type === "running";
                 return (
-                  <ReasoningRoot streaming={running}>
+                  <ReasoningRoot defaultOpen streaming={running}>
                     <ReasoningTrigger active={running} />
                     <ReasoningContent aria-busy={running}>
                       <ReasoningText>{children}</ReasoningText>
@@ -595,12 +682,7 @@ const UserMessage: FC = () => {
       <div className="aui-user-message-content-wrapper relative col-start-1 ms-auto w-fit min-w-[3rem] max-w-[90%] sm:max-w-[85%]">
         <div className="aui-user-message-content peer min-w-0 whitespace-pre-wrap break-words rounded-2xl rounded-tr-md bg-blue-600 px-4 py-2.5 text-white shadow-sm shadow-blue-600/10 empty:hidden">
           <MessagePrimitive.Quote>
-            {({ text }) => (
-              <blockquote className="mb-2 border-s-2 border-white/50 ps-2.5 text-xs leading-5 text-blue-50">
-                <span className="mb-0.5 block font-medium text-white">引用的回复</span>
-                <span className="line-clamp-4 whitespace-pre-wrap break-words">{text}</span>
-              </blockquote>
-            )}
+            {({ text }) => <SentQuoteCard text={text} />}
           </MessagePrimitive.Quote>
           <MessagePrimitive.Parts components={{ Text: UserMessageText }} />
         </div>

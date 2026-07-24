@@ -73,7 +73,7 @@ export function CodeWorkbench({
   onSelectFile: (path: string) => void;
   onChangeContent: (path: string, content: string) => void;
   onCloseFile: (path: string) => void;
-  onSaveFile: (path: string) => void;
+  onSaveFile: (path: string, content?: string) => void;
   saving?: boolean;
   onAskSelection: (payload: CodeSelectionPayload) => void;
   revealLocation?: CodeLocation | null;
@@ -144,7 +144,8 @@ export function CodeWorkbench({
       label: "保存文件",
       keybindings: [monaco.KeyMod.CtrlCmd | monaco.KeyCode.KeyS],
       run: () => {
-        if (active) onSaveFile(active.path);
+        const model = editor.getModel();
+        if (active && model) onSaveFile(active.path, model.getValue());
       },
     });
     editor.onDidChangeCursorSelection(() => {
@@ -243,7 +244,10 @@ export function CodeWorkbench({
             variant="ghost"
             className="h-7 rounded-md px-2 text-xs text-slate-600"
             disabled={!active || saving}
-            onClick={() => active && onSaveFile(active.path)}
+            onClick={() => {
+              const model = editorRef.current?.getModel();
+              if (active && model) onSaveFile(active.path, model.getValue());
+            }}
           >
             {saving ? <Loader2 className="size-3.5 animate-spin" /> : <Save className="size-3.5" />}
             保存

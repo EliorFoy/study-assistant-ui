@@ -204,7 +204,7 @@ const defaultComponents = memoizeMarkdownComponents({
   table: ({ className, ...props }) => (
     <table
       className={cn(
-        "aui-md-table my-3 w-full border-separate border-spacing-0 overflow-y-auto",
+        "aui-md-table my-3 block max-w-full overflow-x-auto border-separate border-spacing-0",
         className,
       )}
       {...props}

@@ -13,9 +13,9 @@ import {
   CollapsibleTrigger,
 } from "@/components/ui/collapsible";
 import { Input } from "@/components/ui/input";
-import { NativeSelect } from "@/components/ui/native-select";
 import { Switch } from "@/components/ui/switch";
 import { Textarea } from "@/components/ui/textarea";
+import { cn } from "@/lib/utils";
 import { createLocalStorageAdapter, createSimpleTitleAdapter } from "@assistant-ui/core/react";
 import {
   AssistantRuntimeProvider,
@@ -65,6 +65,7 @@ import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 type ProviderKind = "openai-chat" | "openai-responses" | "anthropic";
 type WebSearchProvider = "bing" | "tavily" | "searxng";
 type ReasoningEffort = "none" | "low" | "medium" | "high";
+type ReasoningProtocol = "auto" | "openai" | "chat-template" | "disabled";
 
 type ChatMessage = {
   role: "system" | "user" | "assistant";
@@ -79,10 +80,12 @@ type ProviderConfig = {
   models: string[];
   temperature: number;
   maxTokens: number;
+  limitOutputTokens: boolean;
   stream: boolean;
   anthropicVersion: string;
   headersJson: string;
   reasoningEffort: ReasoningEffort;
+  reasoningProtocol: ReasoningProtocol;
   webSearchProvider: WebSearchProvider;
   webSearchBaseUrl: string;
   webSearchApiKey: string;
@@ -107,10 +110,12 @@ type ApiConnectionConfig = Pick<
   | "models"
   | "temperature"
   | "maxTokens"
+  | "limitOutputTokens"
   | "stream"
   | "anthropicVersion"
   | "headersJson"
   | "reasoningEffort"
+  | "reasoningProtocol"
 >;
 
 type ApiProfile = {
@@ -151,10 +156,12 @@ const DEFAULT_SETTINGS: ProviderConfig = {
   models: ["gpt-4o-mini"],
   temperature: 0.2,
   maxTokens: 4096,
+  limitOutputTokens: false,
   stream: true,
   anthropicVersion: "2023-06-01",
   headersJson: "{}",
   reasoningEffort: "none",
+  reasoningProtocol: "auto",
   webSearchProvider: "bing",
   webSearchBaseUrl: "",
   webSearchApiKey: "",
@@ -164,7 +171,13 @@ const DEFAULT_SETTINGS: ProviderConfig = {
 const LEGACY_PLACEHOLDER_MODELS = new Set(["local-model"]);
 
 function normalizeModelList(value: unknown, currentModel: string) {
-  const values = Array.isArray(value) ? value : [];
+  // Accept the old textarea format only while migrating existing settings.
+  // New settings are always stored as an explicit array managed by the UI.
+  const values = Array.isArray(value)
+    ? value
+    : typeof value === "string"
+      ? value.split(/\r?\n|,/)
+      : [];
   return Array.from(
     new Set(
       [...values, currentModel]
@@ -179,7 +192,20 @@ function parseSettings(value: string | null): ProviderConfig {
   if (!value) return DEFAULT_SETTINGS;
   try {
     const parsed = { ...DEFAULT_SETTINGS, ...JSON.parse(value) } as ProviderConfig;
-    return { ...parsed, models: normalizeModelList(parsed.models, parsed.model) };
+    const normalized = {
+      ...parsed,
+      models: normalizeModelList(parsed.models, parsed.model),
+      reasoningEffort: REASONING_EFFORTS.includes(parsed.reasoningEffort)
+        ? parsed.reasoningEffort
+        : DEFAULT_SETTINGS.reasoningEffort,
+      reasoningProtocol: REASONING_PROTOCOLS.includes(parsed.reasoningProtocol)
+        ? parsed.reasoningProtocol
+        : DEFAULT_SETTINGS.reasoningProtocol,
+      limitOutputTokens: typeof parsed.limitOutputTokens === "boolean"
+        ? parsed.limitOutputTokens
+        : DEFAULT_SETTINGS.limitOutputTokens,
+    };
+    return normalized;
   } catch {
     return DEFAULT_SETTINGS;
   }
@@ -202,6 +228,37 @@ const PROVIDER_LABELS: Record<ProviderKind, string> = {
   anthropic: "Anthropic",
 };
 
+const PROVIDER_OPTIONS: ModelOption[] = [
+  {
+    id: "openai-chat",
+    name: "OpenAI Chat Completions",
+    description: "兼容大多数第三方 /v1/chat/completions 服务",
+  },
+  {
+    id: "openai-responses",
+    name: "OpenAI Responses",
+    description: "使用 /v1/responses 与原生 reasoning 输出",
+  },
+  {
+    id: "anthropic",
+    name: "Anthropic Messages",
+    description: "使用 /v1/messages 协议",
+  },
+];
+
+const SEARCH_PROVIDER_OPTIONS: ModelOption[] = [
+  { id: "bing", name: "Bing", description: "免 API Key，失败时回退 DuckDuckGo" },
+  { id: "tavily", name: "Tavily", description: "需要 Tavily API Key" },
+  { id: "searxng", name: "SearXNG", description: "连接自建搜索服务" },
+];
+
+const REASONING_PROTOCOL_OPTIONS: ModelOption[] = [
+  { id: "auto", name: "自动判断", description: "按模型名称和服务地址选择协议" },
+  { id: "openai", name: "OpenAI reasoning_effort", description: "适合 OpenAI 与多数兼容网关" },
+  { id: "chat-template", name: "Qwen / vLLM chat_template_kwargs", description: "适合本地 Qwen、vLLM 与 Ollama" },
+  { id: "disabled", name: "关闭思考参数", description: "不发送额外 thinking 字段" },
+];
+
 const SEARCH_PROVIDER_DEFAULT_URLS: Record<WebSearchProvider, string> = {
   bing: "",
   tavily: "https://api.tavily.com",
@@ -221,6 +278,13 @@ const REASONING_EFFORTS: readonly ReasoningEffort[] = [
   "high",
 ];
 
+const REASONING_PROTOCOLS: readonly ReasoningProtocol[] = [
+  "auto",
+  "openai",
+  "chat-template",
+  "disabled",
+];
+
 const REASONING_EFFORT_OPTIONS = [
   { id: "none", name: "关闭" },
   { id: "low", name: "低" },
@@ -237,10 +301,12 @@ function pickApiConnectionConfig(settings: ProviderConfig): ApiConnectionConfig 
     models: normalizeModelList(settings.models, settings.model),
     temperature: settings.temperature,
     maxTokens: settings.maxTokens,
+    limitOutputTokens: settings.limitOutputTokens,
     stream: settings.stream,
     anthropicVersion: settings.anthropicVersion,
     headersJson: settings.headersJson,
     reasoningEffort: settings.reasoningEffort,
+    reasoningProtocol: settings.reasoningProtocol,
   };
 }
 
@@ -297,6 +363,9 @@ function normalizeApiConnectionConfig(
   const reasoningEffort = REASONING_EFFORTS.includes(candidate.reasoningEffort as ReasoningEffort)
     ? candidate.reasoningEffort as ReasoningEffort
     : fallback.reasoningEffort;
+  const reasoningProtocol = REASONING_PROTOCOLS.includes(candidate.reasoningProtocol as ReasoningProtocol)
+    ? candidate.reasoningProtocol as ReasoningProtocol
+    : fallback.reasoningProtocol;
 
   return {
     provider,
@@ -306,10 +375,14 @@ function normalizeApiConnectionConfig(
     models: normalizeModelList(candidate.models, stringValue(candidate.model, fallback.model)),
     temperature: finiteNumber(candidate.temperature, fallback.temperature),
     maxTokens: finiteNumber(candidate.maxTokens, fallback.maxTokens),
+    limitOutputTokens: typeof candidate.limitOutputTokens === "boolean"
+      ? candidate.limitOutputTokens
+      : false,
     stream: typeof candidate.stream === "boolean" ? candidate.stream : fallback.stream,
     anthropicVersion: stringValue(candidate.anthropicVersion, fallback.anthropicVersion),
     headersJson: stringValue(candidate.headersJson, fallback.headersJson),
     reasoningEffort,
+    reasoningProtocol,
   };
 }
 
@@ -363,13 +436,20 @@ function normalizeProviderConfig(config: ProviderConfig) {
     apiKey: config.apiKey,
     model: config.model,
     temperature: Number(config.temperature),
-    maxTokens: Number(config.maxTokens),
-    stream: Boolean(config.stream),
+    maxTokens: config.limitOutputTokens && Number(config.maxTokens) > 0
+      ? Number(config.maxTokens)
+      : undefined,
+    // Older saved profiles may not contain this field. Streaming is the
+    // default; only an explicit false should disable it.
+    stream: config.stream !== false,
     anthropicVersion: config.anthropicVersion,
     headers: safeJsonHeaders(config.headersJson),
     reasoningEffort: REASONING_EFFORTS.includes(config.reasoningEffort)
       ? config.reasoningEffort
       : "none",
+    reasoningProtocol: REASONING_PROTOCOLS.includes(config.reasoningProtocol)
+      ? config.reasoningProtocol
+      : "auto",
   };
 }
 
@@ -1158,7 +1238,7 @@ function SideChat({ open, setOpen, pendingQuote, contextText, settings, reasonin
   if (!open) return null;
 
   return (
-    <div className="flex h-full w-full flex-col overflow-hidden bg-white">
+    <div className="flex h-full w-full min-w-0 flex-col overflow-hidden bg-white">
       <div className="flex min-h-16 items-center justify-between gap-2 border-b border-slate-200/80 bg-white/90 px-4 py-2.5 backdrop-blur-xl">
         <div className="flex min-w-0 items-center gap-3">
           <div className="flex size-9 shrink-0 items-center justify-center rounded-xl bg-indigo-50 text-indigo-600">
@@ -1221,7 +1301,7 @@ function SideChat({ open, setOpen, pendingQuote, contextText, settings, reasonin
         </div>
       )}
 
-      <div className="min-h-0 flex-1">
+      <div className="min-h-0 min-w-0 flex-1 overflow-hidden">
         <AssistantRuntimeProvider runtime={runtime}>
           <Thread
             components={{ Welcome: SideWelcome }}
@@ -1259,6 +1339,13 @@ function SettingsSidePanel({
     (profile) => profile.id === profileStore.activeId,
   ) ?? profileStore.profiles[0];
   const [profileName, setProfileName] = useState(activeProfile?.name ?? "");
+  const [newModelName, setNewModelName] = useState("");
+  const [availableModels, setAvailableModels] = useState<string[]>([]);
+  const [availableModelQuery, setAvailableModelQuery] = useState("");
+  const [modelsFetchState, setModelsFetchState] = useState<{
+    status: "idle" | "loading" | "success" | "error";
+    message: string;
+  }>({ status: "idle", message: "" });
   const [formError, setFormError] = useState<string | null>(null);
   const [showApiKey, setShowApiKey] = useState(false);
   const [testState, setTestState] = useState<{
@@ -1268,12 +1355,131 @@ function SettingsSidePanel({
   const profileOptions = useMemo(() => getApiProfileOptions(profileStore), [profileStore]);
 
   useEffect(() => {
-    setDraft(settings);
+    setDraft({
+      ...settings,
+      models: normalizeModelList(settings.models, settings.model),
+    });
     setProfileName(activeProfile?.name ?? "");
+    setNewModelName("");
+    setAvailableModels([]);
+    setAvailableModelQuery("");
+    setModelsFetchState({ status: "idle", message: "" });
     setFormError(null);
     setShowApiKey(false);
     setTestState({ status: "idle", message: "" });
   }, [settings, open, profileStore.activeId, activeProfile?.name]);
+
+  useEffect(() => {
+    setAvailableModels([]);
+    setAvailableModelQuery("");
+    setModelsFetchState({ status: "idle", message: "" });
+  }, [draft.baseUrl, draft.provider]);
+
+  const filteredAvailableModels = useMemo(() => {
+    const query = availableModelQuery.trim().toLowerCase();
+    if (!query) return availableModels;
+    return availableModels.filter((model) => model.toLowerCase().includes(query));
+  }, [availableModelQuery, availableModels]);
+
+  const addModel = () => {
+    const model = newModelName.trim();
+    if (!model) {
+      setFormError("请输入要添加的模型名称");
+      return;
+    }
+    const models = normalizeModelList(draft.models, draft.model);
+    const existing = models.find((item) => item.toLowerCase() === model.toLowerCase());
+    setDraft((previous) => ({
+      ...previous,
+      model: existing ?? model,
+      models: existing ? models : [...models, model],
+    }));
+    setNewModelName("");
+    setFormError(existing ? "该模型已经存在，已切换为当前模型" : null);
+  };
+
+  const addAvailableModel = (model: string) => {
+    const normalized = model.trim();
+    if (!normalized) return;
+    const existing = draft.models.find(
+      (item) => item.toLowerCase() === normalized.toLowerCase(),
+    );
+    if (existing) {
+      setFormError("该模型已经在已管理模型中");
+      return;
+    }
+    setDraft((previous) => ({
+      ...previous,
+      model: previous.model || normalized,
+      models: [...normalizeModelList(previous.models, previous.model), normalized],
+    }));
+    setFormError(null);
+  };
+
+  const fetchAvailableModels = async () => {
+    let timeoutId: ReturnType<typeof setTimeout> | undefined;
+    try {
+      const baseUrl = draft.baseUrl.trim().replace(/\/+$/, "");
+      if (!baseUrl) throw new Error("请先填写 Base URL");
+      const headers = safeJsonHeaders(draft.headersJson);
+      setFormError(null);
+      setModelsFetchState({ status: "loading", message: "正在从 /models 获取模型列表…" });
+      const controller = new AbortController();
+      timeoutId = setTimeout(() => controller.abort(), 25_000);
+      const response = await fetch("/api/models", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          provider: draft.provider,
+          baseUrl,
+          apiKey: draft.apiKey,
+          anthropicVersion: draft.anthropicVersion,
+          headers,
+        }),
+        signal: controller.signal,
+      });
+      const json = await response.json().catch(() => ({}));
+      if (!response.ok) {
+        throw new Error(String(json?.error ?? `获取模型列表失败：HTTP ${response.status}`));
+      }
+      const models = Array.isArray(json?.models)
+        ? json.models.filter((model: unknown): model is string => typeof model === "string" && Boolean(model.trim()))
+        : [];
+      if (!models.length) throw new Error("服务没有返回可识别的模型名称");
+      setAvailableModels(models);
+      setAvailableModelQuery("");
+      setModelsFetchState({
+        status: "success",
+        message: `已获取 ${models.length} 个候选模型，请手动选择添加。`,
+      });
+    } catch (error) {
+      const message = error instanceof Error && error.name === "AbortError"
+        ? "获取模型列表超时，请检查 Base URL 和服务状态"
+        : error instanceof Error
+          ? error.message
+          : "获取模型列表失败";
+      setAvailableModels([]);
+      setModelsFetchState({ status: "error", message });
+    } finally {
+      if (timeoutId !== undefined) clearTimeout(timeoutId);
+    }
+  };
+
+  const selectModel = (model: string) => {
+    setDraft((previous) => ({ ...previous, model }));
+    setFormError(null);
+  };
+
+  const removeModel = (model: string) => {
+    setDraft((previous) => {
+      const models = previous.models.filter((item) => item !== model);
+      const nextModel = previous.model === model
+        ? models[0] ?? ""
+        : previous.model;
+      return { ...previous, model: nextModel, models };
+    });
+    setFormError(null);
+  };
 
   const normalizeApiDraft = () => {
     if (!draft.baseUrl.trim()) throw new Error("请填写 Base URL");
@@ -1283,8 +1489,8 @@ function SettingsSidePanel({
     if (!Number.isFinite(draft.temperature) || draft.temperature < 0 || draft.temperature > 2) {
       throw new Error("Temperature 需要在 0 到 2 之间");
     }
-    if (!Number.isFinite(draft.maxTokens) || draft.maxTokens < 1) {
-      throw new Error("Max tokens 必须大于 0");
+    if (draft.limitOutputTokens && (!Number.isFinite(draft.maxTokens) || draft.maxTokens < 1)) {
+      throw new Error("启用输出限制时，最大输出 tokens 必须大于 0");
     }
     safeJsonHeaders(draft.headersJson);
     return {
@@ -1466,21 +1672,24 @@ function SettingsSidePanel({
           <div className="space-y-4">
             <label className="settings-field">
               <span>API 类型</span>
-              <NativeSelect
-                className="settings-input"
+              <ModelSelector
+                models={PROVIDER_OPTIONS}
                 value={draft.provider}
-                onChange={(e) => {
-                  const provider = e.target.value as ProviderKind;
+                onValueChange={(value) => {
+                  const provider = value as ProviderKind;
                   setDraft((prev) => ({
                     ...prev,
                     provider,
                   }));
                 }}
-              >
-                <option value="openai-chat">OpenAI Chat Completions</option>
-                <option value="openai-responses">OpenAI Responses</option>
-                <option value="anthropic">Anthropic Messages</option>
-              </NativeSelect>
+                registerModelContext={false}
+                searchable={false}
+                variant="outline"
+                size="default"
+                align="start"
+                className="h-10 w-full justify-between rounded-lg border-slate-200 bg-white"
+                contentClassName="z-[110]"
+              />
             </label>
 
             <label className="settings-field">
@@ -1518,34 +1727,178 @@ function SettingsSidePanel({
               </div>
             </label>
 
-            <label className="settings-field">
-              <span>当前模型</span>
-              <Input
-                className="settings-input"
-                placeholder="gpt-4o-mini"
-                value={draft.model}
-                onChange={(event) => setDraft((previous) => ({
-                  ...previous,
-                  model: event.target.value,
-                }))}
-              />
-            </label>
-
-            <label className="settings-field">
-              <span>此 API 可用模型（每行一个）</span>
-              <Textarea
-                className="settings-input min-h-28 resize-y font-mono text-xs leading-5"
-                placeholder={"gpt-4o-mini\ngpt-4.1\nQwen3.6-35b-a3b-nvfp4"}
-                value={draft.models.join("\n")}
-                onChange={(event) => setDraft((previous) => ({
-                  ...previous,
-                  models: normalizeModelList(event.target.value.split(/\r?\n|,/), previous.model),
-                }))}
-              />
+            <div className="settings-field">
+              <span>模型管理</span>
+              <div className="flex gap-2">
+                <Input
+                  className="settings-input flex-1"
+                  placeholder="输入模型名称，例如 Qwen3.6-35b-a3b-nvfp4"
+                  value={newModelName}
+                  onChange={(event) => setNewModelName(event.target.value)}
+                  onKeyDown={(event) => {
+                    if (event.key === "Enter") {
+                      event.preventDefault();
+                      addModel();
+                    }
+                  }}
+                />
+                <Button
+                  type="button"
+                  variant="outline"
+                  disabled={!newModelName.trim()}
+                  className="h-10 shrink-0 rounded-lg bg-white"
+                  onClick={addModel}
+                >
+                  <Plus size={14} /> 添加并选中
+                </Button>
+              </div>
+              <div className="mt-2 flex flex-wrap items-center gap-2">
+                <Button
+                  type="button"
+                  variant="outline"
+                  className="h-9 rounded-lg bg-white"
+                  disabled={modelsFetchState.status === "loading" || !draft.baseUrl.trim()}
+                  onClick={fetchAvailableModels}
+                >
+                  <RotateCcw
+                    size={14}
+                    className={modelsFetchState.status === "loading" ? "animate-spin" : undefined}
+                  />
+                  {modelsFetchState.status === "loading" ? "获取中…" : "从 /models 获取"}
+                </Button>
+                <span className="text-[11px] leading-5 text-slate-400">
+                  只读取候选列表，不会自动加入或覆盖当前模型。
+                </span>
+              </div>
+              {modelsFetchState.message && (
+                <div
+                  className={cn(
+                    "mt-2 rounded-lg border px-2.5 py-2 text-[11px] leading-5",
+                    modelsFetchState.status === "error"
+                      ? "border-red-200 bg-red-50 text-red-700"
+                      : modelsFetchState.status === "success"
+                        ? "border-emerald-200 bg-emerald-50 text-emerald-700"
+                        : "border-blue-100 bg-blue-50 text-blue-700",
+                  )}
+                >
+                  {modelsFetchState.message}
+                </div>
+              )}
+              {availableModels.length > 0 && (
+                <div className="mt-2 overflow-hidden rounded-xl border border-blue-100 bg-blue-50/30">
+                  <div className="border-b border-blue-100 bg-white/80 p-2">
+                    <Input
+                      className="h-9 bg-white text-xs"
+                      placeholder={`搜索 ${availableModels.length} 个候选模型`}
+                      value={availableModelQuery}
+                      onChange={(event) => setAvailableModelQuery(event.target.value)}
+                    />
+                  </div>
+                  <div className="max-h-56 space-y-1 overflow-y-auto p-2">
+                    {filteredAvailableModels.length === 0 ? (
+                      <div className="px-2 py-4 text-center text-xs text-slate-400">
+                        没有匹配的候选模型
+                      </div>
+                    ) : (
+                      filteredAvailableModels.slice(0, 250).map((model) => {
+                        const added = draft.models.some(
+                          (item) => item.toLowerCase() === model.toLowerCase(),
+                        );
+                        return (
+                          <div
+                            key={model}
+                            className="flex items-center gap-2 rounded-lg bg-white px-2.5 py-2 shadow-sm shadow-slate-900/[0.03]"
+                          >
+                            <span className="min-w-0 flex-1 truncate text-xs font-medium text-slate-700" title={model}>
+                              {model}
+                            </span>
+                            <Button
+                              type="button"
+                              variant={added ? "ghost" : "outline"}
+                              size="sm"
+                              disabled={added}
+                              className={cn(
+                                "h-7 rounded-md px-2 text-[11px]",
+                                added && "text-emerald-600 opacity-100",
+                              )}
+                              onClick={() => addAvailableModel(model)}
+                            >
+                              {added ? "已添加" : "添加"}
+                            </Button>
+                          </div>
+                        );
+                      })
+                    )}
+                  </div>
+                  {filteredAvailableModels.length > 250 && (
+                    <div className="border-t border-blue-100 bg-white/70 px-3 py-2 text-[10px] text-slate-400">
+                      当前仅显示前 250 项，请使用搜索框缩小范围。
+                    </div>
+                  )}
+                </div>
+              )}
+              <div className="mt-2 space-y-1.5 rounded-xl border border-slate-200 bg-white p-2">
+                {draft.models.length === 0 ? (
+                  <div className="px-2 py-3 text-xs text-slate-400">
+                    暂无模型，请先添加一个模型名称。
+                  </div>
+                ) : (
+                  draft.models.map((model) => {
+                    const selected = model === draft.model;
+                    return (
+                      <div
+                        key={model}
+                        className={cn(
+                          "flex items-center gap-2 rounded-lg border px-2.5 py-2",
+                          selected
+                            ? "border-blue-200 bg-blue-50/70"
+                            : "border-transparent hover:bg-slate-50",
+                        )}
+                      >
+                        <button
+                          type="button"
+                          className="min-w-0 flex-1 truncate text-left text-xs font-medium text-slate-700"
+                          title={model}
+                          onClick={() => selectModel(model)}
+                        >
+                          {model}
+                        </button>
+                        {selected ? (
+                          <span className="shrink-0 rounded-full bg-blue-100 px-2 py-0.5 text-[10px] font-medium text-blue-700">
+                            当前
+                          </span>
+                        ) : (
+                          <Button
+                            type="button"
+                            variant="ghost"
+                            size="sm"
+                            className="h-7 rounded-md px-2 text-[11px] text-slate-500"
+                            onClick={() => selectModel(model)}
+                          >
+                            设为当前
+                          </Button>
+                        )}
+                        <Button
+                          type="button"
+                          variant="ghost"
+                          size="icon-xs"
+                          disabled={draft.models.length <= 1}
+                          className="text-slate-400 hover:bg-red-50 hover:text-red-600 disabled:cursor-not-allowed disabled:opacity-30"
+                          title={`删除 ${model}`}
+                          aria-label={`删除 ${model}`}
+                          onClick={() => removeModel(model)}
+                        >
+                          <Trash2 size={13} />
+                        </Button>
+                      </div>
+                    );
+                  })
+                )}
+              </div>
               <span className="text-[11px] font-normal leading-5 text-slate-400">
-                聊天模型下拉框只会显示这里保存的模型。
+                手动输入会添加并设为当前模型；从 /models 获取的候选需要逐个添加。最后还需点击底部“保存设置”。
               </span>
-            </label>
+            </div>
           </div>
         </section>
 
@@ -1558,22 +1911,25 @@ function SettingsSidePanel({
           <div className="space-y-4">
             <label className="settings-field">
               <span>搜索服务</span>
-              <NativeSelect
-                className="settings-input"
+              <ModelSelector
+                models={SEARCH_PROVIDER_OPTIONS}
                 value={draft.webSearchProvider}
-                onChange={(event) => {
-                  const provider = event.target.value as WebSearchProvider;
+                onValueChange={(value) => {
+                  const provider = value as WebSearchProvider;
                   setDraft((previous) => ({
                     ...previous,
                     webSearchProvider: provider,
                     webSearchBaseUrl: SEARCH_PROVIDER_DEFAULT_URLS[provider],
                   }));
                 }}
-              >
-                <option value="bing">Bing（免 API Key）</option>
-                <option value="tavily">Tavily</option>
-                <option value="searxng">SearXNG（自建）</option>
-              </NativeSelect>
+                registerModelContext={false}
+                searchable={false}
+                variant="outline"
+                size="default"
+                align="start"
+                className="h-10 w-full justify-between rounded-lg border-slate-200 bg-white"
+                contentClassName="z-[110]"
+              />
             </label>
 
             {draft.webSearchProvider === "bing" && (
@@ -1638,16 +1994,68 @@ function SettingsSidePanel({
               <span>Temperature</span>
               <Input className="settings-input" type="number" min="0" max="2" step="0.1" value={draft.temperature} onChange={(e) => setDraft((prev) => ({ ...prev, temperature: Number(e.target.value) }))} />
             </label>
-            <label className="settings-field">
-              <span>Max tokens</span>
-              <Input className="settings-input" type="number" min="1" value={draft.maxTokens} onChange={(e) => setDraft((prev) => ({ ...prev, maxTokens: Number(e.target.value) }))} />
-            </label>
+            <div className="settings-field">
+              <div className="flex items-center justify-between gap-3">
+                <div>
+                  <span className="block">限制最大输出长度</span>
+                  <span className="mt-0.5 block text-[11px] font-normal leading-5 text-slate-400">
+                    {draft.provider === "anthropic"
+                      ? "Anthropic 接口必须有上限；关闭时使用 8192 tokens。"
+                      : "默认关闭，不主动发送长度字段，由模型服务自行决定。"}
+                  </span>
+                </div>
+                <Switch
+                  checked={draft.limitOutputTokens}
+                  onCheckedChange={(checked) => setDraft((previous) => ({
+                    ...previous,
+                    limitOutputTokens: checked,
+                  }))}
+                />
+              </div>
+              {draft.limitOutputTokens && (
+                <Input
+                  className="settings-input mt-2"
+                  type="number"
+                  min="1"
+                  value={draft.maxTokens}
+                  onChange={(event) => setDraft((previous) => ({
+                    ...previous,
+                    maxTokens: Number(event.target.value),
+                  }))}
+                  aria-label="最大输出 tokens"
+                />
+              )}
+            </div>
           </div>
 
           {draft.provider === "anthropic" && (
             <label className="settings-field mt-4">
               <span>Anthropic-Version</span>
               <Input className="settings-input" value={draft.anthropicVersion} onChange={(e) => setDraft((prev) => ({ ...prev, anthropicVersion: e.target.value }))} />
+            </label>
+          )}
+
+          {draft.provider === "openai-chat" && (
+            <label className="settings-field mt-4">
+              <span>思考参数协议</span>
+              <ModelSelector
+                models={REASONING_PROTOCOL_OPTIONS}
+                value={draft.reasoningProtocol}
+                onValueChange={(value) => setDraft((previous) => ({
+                  ...previous,
+                  reasoningProtocol: value as ReasoningProtocol,
+                }))}
+                registerModelContext={false}
+                searchable={false}
+                variant="outline"
+                size="default"
+                align="start"
+                className="h-10 w-full justify-between rounded-lg border-slate-200 bg-white"
+                contentClassName="z-[110]"
+              />
+              <span className="text-[11px] font-normal leading-5 text-slate-400">
+                第三方 Chat Completions 服务实现不完全一致；“自动”会按地址和模型名选择，并在参数不支持时回退。
+              </span>
             </label>
           )}
 
@@ -1979,12 +2387,13 @@ function MainApp() {
 
   const addWorkspaceContextToMain = (content: string) => {
     try {
-      const composer = runtime.thread.composer;
-      const existing = composer.getState().text.trim();
-      composer.setText(existing ? `${existing}\n\n${content}` : content);
+      runtime.thread.composer.setQuote({
+        text: content,
+        messageId: `workspace-quote-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`,
+      });
     } catch {
       void navigator.clipboard?.writeText(content);
-      window.alert("无法填入主聊天输入框，内容已复制到剪贴板。");
+      window.alert("无法添加工作区引用，内容已复制到剪贴板。");
     }
   };
 
@@ -2032,33 +2441,43 @@ function MainApp() {
       <div className="flex h-[100dvh] overflow-hidden bg-slate-50">
         <LeftHistorySidebar open={historyOpen} onClose={() => setHistoryOpen(false)} />
         <AssistantSidebar
+          open={sideMode !== null}
           onClose={() => changeSideMode(null)}
           assistant={
-            sideMode === "chat" ? (
-              <SideChat
-                key={sideResetTick}
-                open
-                setOpen={(open) => changeSideMode(open ? "chat" : null)}
-                pendingQuote={pendingSideQuote}
-                contextText={sideContextText}
-                settings={settings}
-                reasoningEffort={reasoningEffort}
-                onReasoningEffortChange={setReasoningEffortValue}
-                onQuoteInjected={markSideQuoteInjected}
-                onNewSession={newSideSession}
-              />
-            ) : sideMode === "settings" ? (
-              <SettingsSidePanel
-                open
-                setOpen={(open) => changeSideMode(open ? "settings" : null)}
-                settings={settings}
-                profileStore={profileStore}
-                onActivateProfile={activateApiProfile}
-                onCreateProfile={createApiProfile}
-                onDeleteProfile={deleteApiProfile}
-                onSaveProfile={saveActiveApiProfile}
-              />
-            ) : null
+            <div className="h-full w-full min-w-0 overflow-hidden">
+              <div
+                className={cn("h-full w-full", sideMode !== "chat" && "hidden")}
+                aria-hidden={sideMode !== "chat"}
+              >
+                <SideChat
+                  key={sideResetTick}
+                  open
+                  setOpen={(open) => changeSideMode(open ? "chat" : null)}
+                  pendingQuote={pendingSideQuote}
+                  contextText={sideContextText}
+                  settings={settings}
+                  reasoningEffort={reasoningEffort}
+                  onReasoningEffortChange={setReasoningEffortValue}
+                  onQuoteInjected={markSideQuoteInjected}
+                  onNewSession={newSideSession}
+                />
+              </div>
+              <div
+                className={cn("h-full w-full", sideMode !== "settings" && "hidden")}
+                aria-hidden={sideMode !== "settings"}
+              >
+                <SettingsSidePanel
+                  open={sideMode === "settings"}
+                  setOpen={(open) => changeSideMode(open ? "settings" : null)}
+                  settings={settings}
+                  profileStore={profileStore}
+                  onActivateProfile={activateApiProfile}
+                  onCreateProfile={createApiProfile}
+                  onDeleteProfile={deleteApiProfile}
+                  onSaveProfile={saveActiveApiProfile}
+                />
+              </div>
+            </div>
           }
         >
         <main className="relative flex h-full min-w-0 flex-1 flex-col bg-white">

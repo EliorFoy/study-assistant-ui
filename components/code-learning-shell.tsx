@@ -173,9 +173,10 @@ export function CodeLearningShell({
       });
   }, [openFile, openRequest]);
 
-  const saveFile = async (path: string) => {
+  const saveFile = async (path: string, contentOverride?: string) => {
     const file = files.find((item) => item.path === path);
     if (!file) return;
+    const content = contentOverride ?? file.content;
     setSaving(true);
     try {
       const res = await fetch("/api/workspace", {
@@ -184,14 +185,21 @@ export function CodeLearningShell({
         body: JSON.stringify({
           action: "save",
           path,
-          content: file.content,
+          content,
         }),
       });
       const data = await res.json().catch(() => ({}));
       if (!res.ok) throw new Error(data.error || "保存失败");
+      const verifyRes = await fetch(
+        `/api/workspace?action=read&path=${encodeURIComponent(path)}`,
+      );
+      const verify = await verifyRes.json().catch(() => ({}));
+      if (!verifyRes.ok || verify.content !== content) {
+        throw new Error("保存请求已返回，但从磁盘回读内容不一致");
+      }
       setFiles((prev) =>
         prev.map((item) =>
-          item.path === path ? { ...item, dirty: false } : item,
+          item.path === path ? { ...item, content, dirty: false } : item,
         ),
       );
     } finally {
@@ -411,8 +419,8 @@ export function CodeLearningShell({
                       return next;
                     });
                   }}
-                  onSaveFile={(path) => {
-                    void saveFile(path).catch((error) => {
+                  onSaveFile={(path, content) => {
+                    void saveFile(path, content).catch((error) => {
                       setBindError(
                         error instanceof Error ? error.message : String(error),
                       );
