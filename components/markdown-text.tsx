@@ -34,7 +34,6 @@ const MarkdownTextImpl = () => {
       }
       className="aui-md"
       components={{ ...defaultComponents, SyntaxHighlighter }}
-      defer
     />
   );
 };

@@ -43,6 +43,7 @@ import {
   type ToolCallMessagePartComponent,
   useAuiState,
 } from "@assistant-ui/react";
+import { useThreadTokenUsage } from "@assistant-ui/react-ai-sdk";
 import {
   ArrowDownIcon,
   ArrowUpIcon,
@@ -104,6 +105,7 @@ type ThreadContextValue = ThreadComponents & {
   composerExtras?: ReactNode;
   modelSelector?: ReactNode;
   threadScopeId?: string;
+  contextWindow?: number;
 };
 
 export type ThreadProps = {
@@ -113,6 +115,7 @@ export type ThreadProps = {
   enableSelectionToolbar?: boolean;
   composerExtras?: ReactNode;
   modelSelector?: ReactNode;
+  contextWindow?: number;
 };
 
 const EMPTY_COMPONENTS: ThreadContextValue = {};
@@ -126,12 +129,12 @@ const isNewChatView = (s: AssistantState) =>
   s.thread.messages.length === 0 &&
   (!s.thread.isLoading || s.threads.isLoading);
 
-export const Thread: FC<ThreadProps> = ({ components = EMPTY_COMPONENTS, onAskSide, onOpenCode, enableSelectionToolbar = true, composerExtras, modelSelector }) => {
+export const Thread: FC<ThreadProps> = ({ components = EMPTY_COMPONENTS, onAskSide, onOpenCode, enableSelectionToolbar = true, composerExtras, modelSelector, contextWindow }) => {
   const isEmpty = useAuiState(isNewChatView);
   const threadScopeId = useId();
 
   return (
-    <ThreadComponentsContext.Provider value={{ ...components, onAskSide, onOpenCode, composerExtras, modelSelector, threadScopeId }}>
+    <ThreadComponentsContext.Provider value={{ ...components, onAskSide, onOpenCode, composerExtras, modelSelector, threadScopeId, contextWindow }}>
       <ThreadRoot isEmpty={isEmpty} enableSelectionToolbar={enableSelectionToolbar} />
     </ThreadComponentsContext.Provider>
   );
@@ -332,8 +335,18 @@ type WorkspaceQuote =
   | { type: "file"; path: string; language: string; content: string }
   | { type: "directory"; path: string; content: string };
 
+type StudyTaskQuote = {
+  type: "study-task";
+  title: string;
+  description: string;
+  prompt: string;
+};
+
+type StructuredQuote = WorkspaceQuote | StudyTaskQuote;
+
 const WORKSPACE_FILE_QUOTE_PATTERN = /^```workspace-file\r?\nfile:\s*([^\r\n]+)\r?\nlanguage:\s*([^\r\n]+)\r?\n([\s\S]*?)\r?\n```$/;
 const WORKSPACE_DIRECTORY_QUOTE_PATTERN = /^```workspace-directory\r?\ndirectory:\s*([^\r\n]+)\r?\n([\s\S]*?)\r?\n```$/;
+const STUDY_TASK_QUOTE_PATTERN = /^```study-task\r?\ntitle:\s*([^\r\n]+)\r?\ndescription:\s*([^\r\n]+)\r?\n([\s\S]*?)\r?\n```$/;
 
 function parseWorkspaceQuote(text: string): WorkspaceQuote | null {
   const file = text.match(WORKSPACE_FILE_QUOTE_PATTERN);
@@ -347,33 +360,66 @@ function parseWorkspaceQuote(text: string): WorkspaceQuote | null {
   return null;
 }
 
+function parseStudyTaskQuote(text: string): StudyTaskQuote | null {
+  const match = text.match(STUDY_TASK_QUOTE_PATTERN);
+  if (!match) return null;
+  return {
+    type: "study-task",
+    title: match[1].trim(),
+    description: match[2].trim(),
+    prompt: match[3].trim(),
+  };
+}
+
+function parseStructuredQuote(text: string): StructuredQuote | null {
+  return parseWorkspaceQuote(text) ?? parseStudyTaskQuote(text);
+}
+
 const ComposerQuoteCard: FC = () => {
   const quoteText = useAuiState((state) => state.composer.quote?.text ?? "");
-  const workspace = parseWorkspaceQuote(quoteText);
+  const structured = parseStructuredQuote(quoteText);
+  const workspace = structured && structured.type !== "study-task" ? structured : null;
+  const studyTask = structured?.type === "study-task" ? structured : null;
+  const accent = workspace ? "indigo" : studyTask ? "violet" : "blue";
 
   return (
     <ComposerPrimitive.Quote
       className={cn(
         "mx-1 flex items-start gap-2 rounded-xl border px-3 py-2 text-sm",
-        workspace
+        accent === "indigo"
           ? "border-indigo-100 bg-indigo-50/80 text-slate-700"
-          : "border-blue-100 bg-blue-50/80 text-slate-700",
+          : accent === "violet"
+            ? "border-violet-100 bg-violet-50/80 text-slate-700"
+            : "border-blue-100 bg-blue-50/80 text-slate-700",
       )}
     >
       {workspace?.type === "directory" ? (
         <FolderTreeIcon className="mt-0.5 size-4 shrink-0 text-indigo-600" />
       ) : workspace?.type === "file" ? (
         <FileCode2Icon className="mt-0.5 size-4 shrink-0 text-indigo-600" />
+      ) : studyTask ? (
+        <SparklesIcon className="mt-0.5 size-4 shrink-0 text-violet-600" />
       ) : (
         <MessageSquarePlusIcon className="mt-0.5 size-4 shrink-0 text-blue-600" />
       )}
       <div className="min-w-0 flex-1">
-        <div className={cn("mb-0.5 text-[11px] font-medium", workspace ? "text-indigo-700" : "text-blue-700")}>
+        <div
+          className={cn(
+            "mb-0.5 text-[11px] font-medium",
+            accent === "indigo"
+              ? "text-indigo-700"
+              : accent === "violet"
+                ? "text-violet-700"
+                : "text-blue-700",
+          )}
+        >
           {workspace
             ? workspace.type === "file"
               ? "已引用工作区文件"
               : "已引用工作区目录"
-            : "已引用回复片段"}
+            : studyTask
+              ? "已选择学习任务"
+              : "已引用回复片段"}
         </div>
         {workspace ? (
           <>
@@ -382,6 +428,16 @@ const ComposerQuoteCard: FC = () => {
             </div>
             <div className="mt-0.5 line-clamp-2 whitespace-pre-wrap break-words font-mono text-[11px] leading-4 text-slate-500">
               {workspace.content || "（空内容）"}
+            </div>
+          </>
+        ) : studyTask ? (
+          <>
+            <div className="truncate text-xs font-medium text-slate-700" title={studyTask.title}>
+              {studyTask.title}
+            </div>
+            <div className="mt-0.5 line-clamp-2 whitespace-pre-wrap break-words text-xs leading-5 text-slate-500">
+              {studyTask.description}
+              {studyTask.prompt ? ` · ${studyTask.prompt}` : ""}
             </div>
           </>
         ) : (
@@ -393,7 +449,14 @@ const ComposerQuoteCard: FC = () => {
           <Button
             variant="ghost"
             size="icon-xs"
-            className={cn("-me-1 -mt-1 text-slate-500", workspace ? "hover:bg-indigo-100" : "hover:bg-blue-100")}
+            className={cn(
+              "-me-1 -mt-1 text-slate-500",
+              accent === "indigo"
+                ? "hover:bg-indigo-100"
+                : accent === "violet"
+                  ? "hover:bg-violet-100"
+                  : "hover:bg-blue-100",
+            )}
             aria-label="移除引用"
             title="移除引用"
           />
@@ -406,8 +469,8 @@ const ComposerQuoteCard: FC = () => {
 };
 
 const SentQuoteCard: FC<{ text: string }> = ({ text }) => {
-  const workspace = parseWorkspaceQuote(text);
-  if (!workspace) {
+  const structured = parseStructuredQuote(text);
+  if (!structured) {
     return (
       <blockquote className="mb-2 border-s-2 border-white/50 ps-2.5 text-xs leading-5 text-blue-50">
         <span className="mb-0.5 block font-medium text-white">引用的回复</span>
@@ -416,21 +479,186 @@ const SentQuoteCard: FC<{ text: string }> = ({ text }) => {
     );
   }
 
-  const Icon = workspace.type === "file" ? FileCode2Icon : FolderTreeIcon;
+  if (structured.type === "study-task") {
+    return (
+      <div className="mb-2 overflow-hidden rounded-xl border border-white/20 bg-slate-950/30 text-left text-blue-50">
+        <div className="flex items-center gap-2 border-b border-white/10 px-3 py-2">
+          <SparklesIcon className="size-3.5 shrink-0 text-violet-200" />
+          <span className="min-w-0 flex-1 truncate text-xs font-medium text-white" title={structured.title}>
+            {structured.title}
+          </span>
+          <span className="shrink-0 text-[10px] text-blue-200">学习任务</span>
+        </div>
+        <div className="space-y-1 px-3 py-2 text-[12px] leading-5">
+          <div className="text-blue-100">{structured.description}</div>
+          <pre className="whitespace-pre-wrap break-words font-sans text-blue-50">
+            {structured.prompt}
+          </pre>
+        </div>
+      </div>
+    );
+  }
+
+  const Icon = structured.type === "file" ? FileCode2Icon : FolderTreeIcon;
   return (
     <div className="mb-2 overflow-hidden rounded-xl border border-white/20 bg-slate-950/30 text-left text-blue-50">
       <div className="flex items-center gap-2 border-b border-white/10 px-3 py-2">
         <Icon className="size-3.5 shrink-0 text-blue-200" />
-        <span className="min-w-0 flex-1 truncate text-xs font-medium text-white" title={workspace.path}>
-          {workspace.path}
+        <span className="min-w-0 flex-1 truncate text-xs font-medium text-white" title={structured.path}>
+          {structured.path}
         </span>
         <span className="shrink-0 text-[10px] text-blue-200">
-          {workspace.type === "file" ? workspace.language : "目录"}
+          {structured.type === "file" ? structured.language : "目录"}
         </span>
       </div>
       <pre className="line-clamp-5 whitespace-pre-wrap break-words px-3 py-2 font-mono text-[11px] leading-4 text-blue-50">
-        {workspace.content || "（空内容）"}
+        {structured.content || "（空内容）"}
       </pre>
+    </div>
+  );
+};
+
+
+type TokenUsageView = {
+  inputTokens?: number;
+  outputTokens?: number;
+  totalTokens?: number;
+  reasoningTokens?: number;
+  cachedInputTokens?: number;
+};
+
+function estimateTokensFromText(text: string) {
+  // Lightweight heuristic for providers that do not return usage.
+  // CJK tends to use more tokens than latin, so weight those chars higher.
+  let units = 0;
+  for (const char of text) {
+    units += /[\u3400-\u9fff]/.test(char) ? 1.2 : 0.25;
+  }
+  return Math.max(0, Math.ceil(units));
+}
+
+function formatTokenCount(value?: number) {
+  if (value === undefined || !Number.isFinite(value)) return "—";
+  if (value >= 1_000_000) return `${(value / 1_000_000).toFixed(1)}M`;
+  if (value >= 10_000) return `${Math.round(value / 1000)}k`;
+  if (value >= 1000) return `${(value / 1000).toFixed(1)}k`;
+  return String(Math.round(value));
+}
+
+function ContextUsageMeter({
+  usage,
+  contextWindow,
+  estimated,
+  compact = false,
+}: {
+  usage?: TokenUsageView;
+  contextWindow?: number;
+  estimated?: boolean;
+  compact?: boolean;
+}) {
+  const used = usage?.inputTokens
+    ?? usage?.totalTokens
+    ?? ((usage?.outputTokens !== undefined && usage?.inputTokens === undefined)
+      ? usage.outputTokens
+      : undefined);
+  if (used === undefined) return null;
+  const windowSize = contextWindow && contextWindow > 0 ? contextWindow : undefined;
+  const ratio = windowSize ? Math.min(1, used / windowSize) : undefined;
+  const percent = ratio !== undefined ? Math.round(ratio * 100) : undefined;
+  const tone = ratio === undefined
+    ? "text-slate-500"
+    : ratio >= 0.9
+      ? "text-red-600"
+      : ratio >= 0.75
+        ? "text-amber-600"
+        : "text-slate-500";
+  const bar = ratio === undefined
+    ? "bg-slate-300"
+    : ratio >= 0.9
+      ? "bg-red-500"
+      : ratio >= 0.75
+        ? "bg-amber-500"
+        : "bg-blue-500";
+
+  return (
+    <div
+      className={cn(
+        "flex items-center gap-2 text-[11px] tabular-nums",
+        tone,
+        compact ? "min-w-0" : "w-full",
+      )}
+      title={
+        [
+          usage?.inputTokens !== undefined ? `输入 ${usage.inputTokens}` : null,
+          usage?.outputTokens !== undefined ? `输出 ${usage.outputTokens}` : null,
+          usage?.reasoningTokens !== undefined ? `思考 ${usage.reasoningTokens}` : null,
+          usage?.cachedInputTokens !== undefined ? `缓存 ${usage.cachedInputTokens}` : null,
+          usage?.totalTokens !== undefined ? `合计 ${usage.totalTokens}` : null,
+          estimated ? "估算值（上游未返回 usage）" : "来自上游 usage",
+        ].filter(Boolean).join(" · ")
+      }
+    >
+      {windowSize ? (
+        <div className="h-1.5 w-16 overflow-hidden rounded-full bg-slate-200/90">
+          <div className={cn("h-full rounded-full transition-all", bar)} style={{ width: `${Math.max(4, (percent ?? 0))}%` }} />
+        </div>
+      ) : null}
+      <span className="whitespace-nowrap">
+        {formatTokenCount(used)}
+        {windowSize ? ` / ${formatTokenCount(windowSize)}` : ""}
+        {percent !== undefined ? ` · ${percent}%` : ""}
+        {estimated ? " · 估" : ""}
+      </span>
+    </div>
+  );
+}
+
+const ThreadContextUsage: FC = () => {
+  const { contextWindow } = useContext(ThreadComponentsContext);
+  const reported = useThreadTokenUsage();
+  const estimate = useAuiState((s) => {
+    const text = s.thread.messages
+      .flatMap((message) => Array.from((message.content ?? []) as readonly unknown[]))
+      .map((part) => {
+        if (!part || typeof part !== "object") return "";
+        const candidate = part as { type?: string; text?: string };
+        return candidate.type === "text" && typeof candidate.text === "string"
+          ? candidate.text
+          : "";
+      })
+      .join("\n");
+    return estimateTokensFromText(text);
+  });
+  const usage = reported ?? { inputTokens: estimate, totalTokens: estimate };
+  const estimated = !reported;
+  if (!usage.inputTokens && !usage.totalTokens && !usage.outputTokens) return null;
+  return (
+    <div className="flex items-center justify-between gap-3 px-1 pb-1">
+      <span className="text-[11px] text-slate-400">上下文窗口</span>
+      <ContextUsageMeter
+        usage={usage}
+        contextWindow={contextWindow}
+        estimated={estimated}
+      />
+    </div>
+  );
+};
+
+const MessageTokenUsage: FC = () => {
+  const { contextWindow } = useContext(ThreadComponentsContext);
+  const usage = useAuiState((s) => {
+    if (s.message.role !== "assistant") return undefined;
+    const metadata = s.message.metadata as unknown as {
+      steps?: ReadonlyArray<{ usage?: TokenUsageView }>;
+      custom?: { usage?: TokenUsageView };
+    };
+    return metadata.custom?.usage
+      ?? metadata.steps?.find((step) => step.usage)?.usage;
+  });
+  if (!usage) return null;
+  return (
+    <div className="ms-1 flex items-center">
+      <ContextUsageMeter usage={usage} contextWindow={contextWindow} compact />
     </div>
   );
 };
@@ -448,6 +676,7 @@ const Composer: FC = () => {
       >
         <ComposerQuoteCard />
         <ComposerAttachments />
+        <ThreadContextUsage />
         <ComposerPrimitive.Input
           placeholder="输入你的学习问题…"
           className="aui-composer-input caret-blue-600 placeholder:text-slate-400 max-h-40 min-h-11 w-full resize-none bg-transparent px-2.5 py-1.5 text-[15px] leading-6 text-slate-800 outline-none sm:text-base"
@@ -632,9 +861,10 @@ const AssistantMessage: FC = () => {
 
       <div
         data-slot="aui_assistant-message-footer"
-        className={cn("ms-11 flex items-center", ACTION_BAR_HEIGHT)}
+        className={cn("ms-11 flex items-center gap-2", ACTION_BAR_HEIGHT)}
       >
         <BranchPicker />
+        <MessageTokenUsage />
         <AssistantActionBar />
       </div>
     </MessagePrimitive.Root>

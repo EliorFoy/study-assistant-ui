@@ -20,7 +20,16 @@ type ReasoningProtocol = "auto" | "openai" | "chat-template" | "disabled";
 
 type StreamChunk =
   | { type: "text"; text: string }
-  | { type: "reasoning"; text: string };
+  | { type: "reasoning"; text: string }
+  | { type: "usage"; usage: TokenUsage };
+
+type TokenUsage = {
+  inputTokens?: number;
+  outputTokens?: number;
+  totalTokens?: number;
+  reasoningTokens?: number;
+  cachedInputTokens?: number;
+};
 
 type ChatMessage = {
   role: "system" | "user" | "assistant";
@@ -220,6 +229,72 @@ function extractOpenAIChatDelta(json: any) {
   return typeof delta === "string" ? delta : "";
 }
 
+function asTokenCount(value: unknown) {
+  return typeof value === "number" && Number.isFinite(value) && value >= 0
+    ? Math.floor(value)
+    : undefined;
+}
+
+function normalizeTokenUsage(value: unknown): TokenUsage | null {
+  if (!value || typeof value !== "object" || Array.isArray(value)) return null;
+  const record = value as Record<string, unknown>;
+  const inputTokens = asTokenCount(
+    record.inputTokens
+      ?? record.input_tokens
+      ?? record.promptTokens
+      ?? record.prompt_tokens,
+  );
+  const outputTokens = asTokenCount(
+    record.outputTokens
+      ?? record.output_tokens
+      ?? record.completionTokens
+      ?? record.completion_tokens,
+  );
+  const reasoningTokens = asTokenCount(
+    record.reasoningTokens
+      ?? record.reasoning_tokens
+      ?? (record.completion_tokens_details as Record<string, unknown> | undefined)?.reasoning_tokens
+      ?? (record.output_tokens_details as Record<string, unknown> | undefined)?.reasoning_tokens,
+  );
+  const cachedInputTokens = asTokenCount(
+    record.cachedInputTokens
+      ?? record.cached_input_tokens
+      ?? (record.prompt_tokens_details as Record<string, unknown> | undefined)?.cached_tokens
+      ?? (record.input_tokens_details as Record<string, unknown> | undefined)?.cached_tokens,
+  );
+  const totalTokens = asTokenCount(
+    record.totalTokens
+      ?? record.total_tokens
+      ?? ((inputTokens !== undefined && outputTokens !== undefined)
+        ? inputTokens + outputTokens
+        : undefined),
+  );
+  if (
+    inputTokens === undefined
+    && outputTokens === undefined
+    && totalTokens === undefined
+    && reasoningTokens === undefined
+    && cachedInputTokens === undefined
+  ) {
+    return null;
+  }
+  return {
+    ...(inputTokens !== undefined ? { inputTokens } : {}),
+    ...(outputTokens !== undefined ? { outputTokens } : {}),
+    ...(totalTokens !== undefined ? { totalTokens } : {}),
+    ...(reasoningTokens !== undefined ? { reasoningTokens } : {}),
+    ...(cachedInputTokens !== undefined ? { cachedInputTokens } : {}),
+  };
+}
+
+function extractProviderUsage(json: any): TokenUsage | null {
+  return normalizeTokenUsage(json?.usage)
+    ?? normalizeTokenUsage(json?.response?.usage)
+    ?? normalizeTokenUsage(json?.message?.usage)
+    ?? normalizeTokenUsage(json?.delta?.usage)
+    ?? null;
+}
+
 function extractResponsesChunk(json: any): StreamChunk | null {
   if (json?.type === "response.output_text.delta" && typeof json.delta === "string") {
     return { type: "text", text: json.delta };
@@ -300,7 +375,9 @@ function isUnsupportedRequestParameter(error: unknown) {
     message.includes("unsupported parameter") ||
     message.includes("extra inputs are not permitted") ||
     message.includes("unrecognized request argument") ||
-    message.includes("unexpected keyword")
+    message.includes("unexpected keyword") ||
+    message.includes("stream_options") ||
+    message.includes("include_usage")
   );
 }
 
@@ -492,6 +569,11 @@ async function* callOpenAIChat(
     temperature: config.temperature,
     stream,
   };
+  if (stream) {
+    // Best-effort: many OpenAI-compatible gateways only return stream usage
+    // when include_usage is requested. Unsupported fields are retried away.
+    baseBody.stream_options = { include_usage: true };
+  }
   const res = await fetchOpenAIChatCompatible(
     base,
     config,
@@ -504,6 +586,7 @@ async function* callOpenAIChat(
     const thinkState = { buffer: "", inside: false };
     let warnedByLength = false;
     let generatedText = "";
+    let usage: TokenUsage | null = null;
     for await (const json of iterateSSE(res)) {
       const delta = extractOpenAIChatDelta(json);
       if (delta) {
@@ -519,11 +602,14 @@ async function* callOpenAIChat(
       if (typeof streamingReasoning === "string") {
         yield { type: "reasoning", text: streamingReasoning } satisfies StreamChunk;
       }
+      const nextUsage = extractProviderUsage(json);
+      if (nextUsage) usage = nextUsage;
       const finishReason = json?.choices?.[0]?.finish_reason;
       if (finishReason === "length") {
         warnedByLength = true;
       }
     }
+    if (usage) yield { type: "usage", usage } satisfies StreamChunk;
     for (const chunk of drainThinkMarkup(thinkState, "", true)) yield chunk;
     if (warnedByLength && continuationDepth < 1 && generatedText.trim()) {
       yield* callOpenAIChat(
@@ -553,6 +639,8 @@ async function* callOpenAIChat(
     const markup = extractThinkMarkup(String(rawText));
     if (markup.reasoning) yield { type: "reasoning", text: markup.reasoning } satisfies StreamChunk;
     if (markup.text) yield { type: "text", text: markup.text } satisfies StreamChunk;
+    const usage = extractProviderUsage(json);
+    if (usage) yield { type: "usage", usage } satisfies StreamChunk;
     if (json?.choices?.[0]?.finish_reason === "length") {
       if (continuationDepth < 1 && markup.text.trim()) {
         yield* callOpenAIChat(
@@ -695,13 +783,21 @@ async function* callAnthropic(
 
   if (stream) {
     let stoppedByLength = false;
+    let usage: TokenUsage | null = null;
     for await (const json of iterateSSE(res)) {
       const chunk = extractAnthropicChunk(json);
-      if (chunk?.text) yield chunk;
+      if (chunk && chunk.type !== "usage" && chunk.text) yield chunk;
       if (json?.type === "message_delta" && json?.delta?.stop_reason === "max_tokens") {
         stoppedByLength = true;
       }
+      const nextUsage = extractProviderUsage(json)
+        ?? normalizeTokenUsage({
+          input_tokens: json?.message?.usage?.input_tokens ?? json?.usage?.input_tokens,
+          output_tokens: json?.usage?.output_tokens ?? json?.message?.usage?.output_tokens,
+        });
+      if (nextUsage) usage = nextUsage;
     }
+    if (usage) yield { type: "usage", usage } satisfies StreamChunk;
     if (stoppedByLength) {
       yield {
         type: "text",
@@ -721,6 +817,12 @@ async function* callAnthropic(
       .join("");
     if (reasoning) yield { type: "reasoning", text: reasoning } satisfies StreamChunk;
     if (text) yield { type: "text", text } satisfies StreamChunk;
+    const usage = extractProviderUsage(json)
+      ?? normalizeTokenUsage({
+        input_tokens: json?.usage?.input_tokens,
+        output_tokens: json?.usage?.output_tokens,
+      });
+    if (usage) yield { type: "usage", usage } satisfies StreamChunk;
     if (json?.stop_reason === "max_tokens") {
       yield {
         type: "text",
@@ -748,6 +850,15 @@ function normalizeAgentPrefix(text: string) {
     .trimStart();
 }
 
+function getAgentTextMode(text: string): "pending" | "tool" | "answer" {
+  const prefix = normalizeAgentPrefix(text).toUpperCase();
+  if (!prefix) return "pending";
+  if (prefix.startsWith("TOOL_CALL")) return "tool";
+  // Keep buffering only while the partial prefix could still become TOOL_CALL.
+  if ("TOOL_CALL".startsWith(prefix)) return "pending";
+  return "answer";
+}
+
 async function runAgentRound(
   config: ProviderConfig,
   messages: ChatMessage[],
@@ -756,9 +867,16 @@ async function runAgentRound(
 ) {
   let text = "";
   let mode: "pending" | "tool" | "answer" = "pending";
+  let emittedTextLength = 0;
+  let usage: TokenUsage | null = null;
 
   for await (const chunk of callProvider(config, messages, signal)) {
-    if (!chunk.text) continue;
+    if (chunk.type === "usage") {
+      usage = chunk.usage;
+      emit(chunk);
+      continue;
+    }
+    if (!("text" in chunk) || !chunk.text) continue;
     if (chunk.type === "reasoning") {
       emit(chunk);
       continue;
@@ -766,28 +884,29 @@ async function runAgentRound(
 
     text += chunk.text;
     if (mode === "answer") {
-      emit(chunk);
+      if (text.length > emittedTextLength) {
+        emit({ type: "text", text: text.slice(emittedTextLength) });
+        emittedTextLength = text.length;
+      }
       continue;
     }
+    if (mode === "tool") continue;
 
-    const prefix = normalizeAgentPrefix(text).toUpperCase();
-    if (!prefix || "TOOL_CALL".startsWith(prefix)) continue;
-    if (prefix.startsWith("TOOL_CALL")) {
-      mode = "tool";
-      continue;
+    mode = getAgentTextMode(text);
+    if (mode === "answer" && text.length > emittedTextLength) {
+      // Flush only the unseen answer so far, then stream later chunks live.
+      emit({ type: "text", text: text.slice(emittedTextLength) });
+      emittedTextLength = text.length;
     }
-
-    mode = "answer";
-    emit({ type: "text", text });
   }
 
   const toolCall = mode === "tool" || mode === "pending"
     ? parseToolCall(text)
     : null;
-  if (!toolCall && mode !== "answer" && text) {
-    emit({ type: "text", text });
+  if (!toolCall && text.length > emittedTextLength) {
+    emit({ type: "text", text: text.slice(emittedTextLength) });
   }
-  return { text, toolCall };
+  return { text, toolCall, usage };
 }
 
 function buildAgentSystemPrompt(workspaceRoot: string | null) {
@@ -917,11 +1036,17 @@ export async function POST(req: NextRequest) {
               payload.config,
               messages,
               req.signal,
-              (chunk) => controller.enqueue(
-                chunk.type === "reasoning"
-                  ? sse("reasoning", { text: chunk.text })
-                  : sse("delta", { text: chunk.text }),
-              ),
+              (chunk) => {
+                if (chunk.type === "usage") {
+                  controller.enqueue(sse("usage", { usage: chunk.usage }));
+                  return;
+                }
+                controller.enqueue(
+                  chunk.type === "reasoning"
+                    ? sse("reasoning", { text: chunk.text })
+                    : sse("delta", { text: chunk.text }),
+                );
+              },
             );
             const { text, toolCall } = round;
             if (!toolCall) {
@@ -946,11 +1071,17 @@ export async function POST(req: NextRequest) {
                 payload.config,
                 messages,
                 req.signal,
-                (chunk) => controller.enqueue(
-                  chunk.type === "reasoning"
-                    ? sse("reasoning", { text: chunk.text })
-                    : sse("delta", { text: chunk.text }),
-                ),
+                (chunk) => {
+                  if (chunk.type === "usage") {
+                    controller.enqueue(sse("usage", { usage: chunk.usage }));
+                    return;
+                  }
+                  controller.enqueue(
+                    chunk.type === "reasoning"
+                      ? sse("reasoning", { text: chunk.text })
+                      : sse("delta", { text: chunk.text }),
+                  );
+                },
               );
               if (finalRound.toolCall) {
                 controller.enqueue(sse("delta", {
@@ -1010,11 +1141,17 @@ export async function POST(req: NextRequest) {
                 payload.config,
                 finalMessages,
                 req.signal,
-                (chunk) => controller.enqueue(
-                  chunk.type === "reasoning"
-                    ? sse("reasoning", { text: chunk.text })
-                    : sse("delta", { text: chunk.text }),
-                ),
+                (chunk) => {
+                  if (chunk.type === "usage") {
+                    controller.enqueue(sse("usage", { usage: chunk.usage }));
+                    return;
+                  }
+                  controller.enqueue(
+                    chunk.type === "reasoning"
+                      ? sse("reasoning", { text: chunk.text })
+                      : sse("delta", { text: chunk.text }),
+                  );
+                },
               );
               if (finalRound.toolCall) {
                 controller.enqueue(sse("delta", {
@@ -1026,7 +1163,11 @@ export async function POST(req: NextRequest) {
           }
         } else {
           for await (const chunk of callProvider(payload.config, messages, req.signal)) {
-            if (!chunk.text) continue;
+            if (chunk.type === "usage") {
+              controller.enqueue(sse("usage", { usage: chunk.usage }));
+              continue;
+            }
+            if (!("text" in chunk) || !chunk.text) continue;
             if (chunk.type === "reasoning") {
               controller.enqueue(sse("reasoning", { text: chunk.text }));
             } else {
@@ -1053,6 +1194,7 @@ export async function POST(req: NextRequest) {
       "Content-Type": "text/event-stream; charset=utf-8",
       "Cache-Control": "no-cache, no-transform",
       Connection: "keep-alive",
+      "X-Accel-Buffering": "no",
     },
   });
 }

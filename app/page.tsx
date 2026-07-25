@@ -80,6 +80,7 @@ type ProviderConfig = {
   models: string[];
   temperature: number;
   maxTokens: number;
+  contextWindow: number;
   limitOutputTokens: boolean;
   stream: boolean;
   anthropicVersion: string;
@@ -110,6 +111,7 @@ type ApiConnectionConfig = Pick<
   | "models"
   | "temperature"
   | "maxTokens"
+  | "contextWindow"
   | "limitOutputTokens"
   | "stream"
   | "anthropicVersion"
@@ -156,6 +158,7 @@ const DEFAULT_SETTINGS: ProviderConfig = {
   models: ["gpt-4o-mini"],
   temperature: 0.2,
   maxTokens: 4096,
+  contextWindow: 128000,
   limitOutputTokens: false,
   stream: true,
   anthropicVersion: "2023-06-01",
@@ -204,6 +207,9 @@ function parseSettings(value: string | null): ProviderConfig {
       limitOutputTokens: typeof parsed.limitOutputTokens === "boolean"
         ? parsed.limitOutputTokens
         : DEFAULT_SETTINGS.limitOutputTokens,
+      contextWindow: typeof parsed.contextWindow === "number" && Number.isFinite(parsed.contextWindow) && parsed.contextWindow > 0
+        ? Math.floor(parsed.contextWindow)
+        : DEFAULT_SETTINGS.contextWindow,
     };
     return normalized;
   } catch {
@@ -301,6 +307,7 @@ function pickApiConnectionConfig(settings: ProviderConfig): ApiConnectionConfig 
     models: normalizeModelList(settings.models, settings.model),
     temperature: settings.temperature,
     maxTokens: settings.maxTokens,
+    contextWindow: settings.contextWindow,
     limitOutputTokens: settings.limitOutputTokens,
     stream: settings.stream,
     anthropicVersion: settings.anthropicVersion,
@@ -375,6 +382,7 @@ function normalizeApiConnectionConfig(
     models: normalizeModelList(candidate.models, stringValue(candidate.model, fallback.model)),
     temperature: finiteNumber(candidate.temperature, fallback.temperature),
     maxTokens: finiteNumber(candidate.maxTokens, fallback.maxTokens),
+    contextWindow: Math.max(1024, finiteNumber(candidate.contextWindow, fallback.contextWindow || 128000)),
     limitOutputTokens: typeof candidate.limitOutputTokens === "boolean"
       ? candidate.limitOutputTokens
       : false,
@@ -539,9 +547,18 @@ function toApiMessages(messages: readonly ThreadMessage[]): ChatMessage[] {
     .filter((message) => message.content.length > 0 && ["system", "user", "assistant"].includes(message.role));
 }
 
+type TokenUsage = {
+  inputTokens?: number;
+  outputTokens?: number;
+  totalTokens?: number;
+  reasoningTokens?: number;
+  cachedInputTokens?: number;
+};
+
 type AppStreamUpdate =
   | { type: "delta"; text: string }
   | { type: "reasoning"; text: string }
+  | { type: "usage"; usage: TokenUsage }
   | { type: "search-started" }
   | { type: "search-results"; results: WebSearchResult[] }
   | { type: "tool-call"; id: string; name: string; arguments: Record<string, unknown> }
@@ -561,6 +578,11 @@ function parseAppSSEFrame(frame: string): AppStreamUpdate | undefined {
   }
   if (event === "reasoning") {
     return { type: "reasoning", text: String(json.text ?? "") };
+  }
+  if (event === "usage") {
+    const usage = json.usage && typeof json.usage === "object" ? json.usage as TokenUsage : undefined;
+    if (!usage) return undefined;
+    return { type: "usage", usage };
   }
   if (event === "search_started") {
     return { type: "search-started" };
@@ -639,11 +661,18 @@ async function readAppSSE(
   }
 }
 
-async function* streamAppResponse(response: Response): AsyncGenerator<{ content: ThreadAssistantMessagePart[] }> {
+async function* streamAppResponse(response: Response): AsyncGenerator<{
+  content: ThreadAssistantMessagePart[];
+  metadata?: {
+    steps?: Array<{ usage: { inputTokens: number; outputTokens: number } }>;
+    custom?: Record<string, unknown>;
+  };
+}> {
   let text = "";
   let reasoning = "";
   let statusText = "";
   let sources: WebSearchResult[] = [];
+  let usage: TokenUsage | null = null;
   const toolOrder: string[] = [];
   const tools = new Map<
     string,
@@ -662,6 +691,8 @@ async function* streamAppResponse(response: Response): AsyncGenerator<{ content:
       statusText = "";
     } else if (update.type === "reasoning") {
       reasoning += update.text;
+    } else if (update.type === "usage") {
+      usage = update.usage;
     } else if (update.type === "search-started") {
       statusText = "正在联网搜索…";
     } else if (update.type === "tool-call") {
@@ -726,6 +757,14 @@ async function* streamAppResponse(response: Response): AsyncGenerator<{ content:
       },
     }));
 
+    const stepUsage = usage
+      && typeof usage.inputTokens === "number"
+      && typeof usage.outputTokens === "number"
+      ? {
+          inputTokens: usage.inputTokens,
+          outputTokens: usage.outputTokens,
+        }
+      : undefined;
     yield {
       content: [
         ...(reasoning
@@ -737,6 +776,14 @@ async function* streamAppResponse(response: Response): AsyncGenerator<{ content:
           : []),
         ...(text ? sourceParts : []),
       ],
+      ...(usage
+        ? {
+            metadata: {
+              ...(stepUsage ? { steps: [{ usage: stepUsage }] } : {}),
+              custom: { usage },
+            },
+          }
+        : {}),
     };
   }
 
@@ -861,7 +908,18 @@ function useStudyChatAdapter(settings: ProviderConfig, agentEnabled: boolean): C
   );
 }
 
+function buildStudyTaskQuote(title: string, description: string, prompt: string) {
+  return [
+    "```study-task",
+    `title: ${title}`,
+    `description: ${description}`,
+    prompt,
+    "```",
+  ].join("\n");
+}
+
 function EmptyThread() {
+  const thread = useThreadRuntime();
   const starters = [
     {
       icon: BrainCircuit,
@@ -900,6 +958,19 @@ function EmptyThread() {
     emerald: "bg-emerald-50 text-emerald-600 group-hover:bg-emerald-600 group-hover:text-white",
   } as const;
 
+  const applyStarter = (title: string, description: string, prompt: string) => {
+    try {
+      thread.composer.setQuote({
+        text: buildStudyTaskQuote(title, description, prompt),
+        messageId: `study-task-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`,
+      });
+      // Keep the input empty so the user fills the actual topic after the task card.
+      thread.composer.setText("");
+    } catch {
+      thread.composer.setText(prompt);
+    }
+  };
+
   return (
     <ThreadPrimitive.Empty>
       <div className="mx-auto flex w-full max-w-2xl flex-col items-center justify-center px-1 pb-8 pt-8 text-center sm:pt-14">
@@ -922,11 +993,12 @@ function EmptyThread() {
 
         <div className="mt-7 grid w-full grid-cols-1 gap-2.5 text-left sm:grid-cols-2">
           {starters.map(({ icon: Icon, title, description, prompt, tone }) => (
-            <ThreadPrimitive.Suggestion
+            <button
               key={title}
-              prompt={prompt}
+              type="button"
               className="group flex min-h-20 items-center gap-3 rounded-2xl border border-slate-200/80 bg-white/80 p-3.5 text-left shadow-[0_1px_2px_rgba(15,23,42,0.03)] transition-all duration-200 hover:-translate-y-0.5 hover:border-blue-200 hover:bg-white hover:shadow-[0_12px_28px_-18px_rgba(37,99,235,0.35)] focus-visible:outline-none focus-visible:ring-4 focus-visible:ring-blue-100"
               aria-label={`${title}：${description}`}
+              onClick={() => applyStarter(title, description, prompt)}
             >
               <span className={`flex size-10 shrink-0 items-center justify-center rounded-xl transition-colors ${toneClasses[tone]}`}>
                 <Icon size={19} />
@@ -936,7 +1008,7 @@ function EmptyThread() {
                 <span className="mt-0.5 block text-xs leading-5 text-slate-500">{description}</span>
               </span>
               <ChevronRight size={16} className="shrink-0 text-slate-300 transition-transform group-hover:translate-x-0.5 group-hover:text-blue-500" />
-            </ThreadPrimitive.Suggestion>
+            </button>
           ))}
         </div>
       </div>
@@ -1304,6 +1376,7 @@ function SideChat({ open, setOpen, pendingQuote, contextText, settings, reasonin
       <div className="min-h-0 min-w-0 flex-1 overflow-hidden">
         <AssistantRuntimeProvider runtime={runtime}>
           <Thread
+            contextWindow={settings.contextWindow}
             components={{ Welcome: SideWelcome }}
             enableSelectionToolbar
             composerExtras={<WebSearchToggle />}
@@ -2026,6 +2099,24 @@ function SettingsSidePanel({
                 />
               )}
             </div>
+            <label className="settings-field">
+              <span>上下文窗口 tokens</span>
+              <Input
+                className="settings-input"
+                type="number"
+                min="1024"
+                step="1024"
+                value={draft.contextWindow}
+                onChange={(event) => setDraft((previous) => ({
+                  ...previous,
+                  contextWindow: Number(event.target.value),
+                }))}
+                aria-label="上下文窗口 tokens"
+              />
+              <span className="text-[11px] font-normal leading-5 text-slate-400">
+                用于显示上下文占用；不会自动截断消息。可按模型实际窗口填写，例如 32k / 128k。
+              </span>
+            </label>
           </div>
 
           {draft.provider === "anthropic" && (
@@ -2584,6 +2675,7 @@ function MainApp() {
                 openRequest={openCodeLocation}
                 chat={
                   <Thread
+                    contextWindow={settings.contextWindow}
                     onAskSide={askInSide}
                     onOpenCode={setOpenCodeLocation}
                     components={{ Welcome: EmptyThread }}
