@@ -81,6 +81,8 @@ type ProviderConfig = {
   temperature: number;
   maxTokens: number;
   contextWindow: number;
+  /** When true, keep the user-entered context window instead of auto-inferring. */
+  contextWindowManual: boolean;
   limitOutputTokens: boolean;
   stream: boolean;
   anthropicVersion: string;
@@ -112,6 +114,7 @@ type ApiConnectionConfig = Pick<
   | "temperature"
   | "maxTokens"
   | "contextWindow"
+  | "contextWindowManual"
   | "limitOutputTokens"
   | "stream"
   | "anthropicVersion"
@@ -159,6 +162,7 @@ const DEFAULT_SETTINGS: ProviderConfig = {
   temperature: 0.2,
   maxTokens: 4096,
   contextWindow: 128000,
+  contextWindowManual: false,
   limitOutputTokens: false,
   stream: true,
   anthropicVersion: "2023-06-01",
@@ -170,6 +174,126 @@ const DEFAULT_SETTINGS: ProviderConfig = {
   webSearchApiKey: "",
   webSearchMaxResults: 5,
 };
+
+
+function parseContextWindowToken(value: string) {
+  const raw = value.trim().toLowerCase().replace(/,/g, "");
+  const match = raw.match(/^(\d+(?:\.\d+)?)(k|m)?$/);
+  if (!match) return undefined;
+  const amount = Number(match[1]);
+  if (!Number.isFinite(amount) || amount <= 0) return undefined;
+  const unit = match[2];
+  if (unit === "m") return Math.round(amount * 1_000_000);
+  if (unit === "k") return Math.round(amount * 1000);
+  return Math.round(amount);
+}
+
+function inferContextWindow(modelName: string, fallback = 128_000) {
+  const model = modelName.trim().toLowerCase();
+  if (!model) return fallback;
+
+  // Explicit size tags in model names, e.g. 262k / 1m / 200000.
+  // Avoid bare 5-7 digit matches like "35b" timestamps; only accept k/m or context/window labels,
+  // or full token counts that look like windows (>= 8192).
+  const tagged = model.match(/(?:^|[^a-z0-9])(\d+(?:\.\d+)?)(k|m)(?:[^a-z0-9]|$)/i)
+    ?? model.match(/(?:ctx|context|window)[-_:/ ]?(\d+(?:\.\d+)?)(k|m)?/i);
+  if (tagged) {
+    const token = `${tagged[1]}${(tagged[2] || "").toLowerCase()}`;
+    const parsed = parseContextWindowToken(token);
+    if (parsed && parsed >= 1024) return parsed;
+  }
+  const bareCount = model.match(/(?:^|[^a-z0-9])(\d{4,7})(?:[^a-z0-9]|$)/);
+  if (bareCount) {
+    const parsed = Number(bareCount[1]);
+    if (Number.isFinite(parsed) && parsed >= 8192 && parsed <= 2_000_000) return Math.floor(parsed);
+  }
+
+  // Higher-context families first.
+  if (/gemini-1\.5|gemini-2\.0|gemini-2\.5|gemini-3|gemini/.test(model)) {
+    if (/flash|pro|ultra|thinking/.test(model)) return 1_000_000;
+    return 1_000_000;
+  }
+  if (/claude-(?:3(\.|-)?5|3-7|4|sonnet-4|opus-4|haiku-3\.5)/.test(model)
+    || /claude-3-5|claude-3\.5|claude-3-7|claude-4/.test(model)) {
+    return 200_000;
+  }
+  if (/claude-3-opus|claude-3-sonnet|claude-3-haiku/.test(model)) return 200_000;
+  if (/gpt-4\.1|gpt-4o|o1|o3|o4|chatgpt-4o/.test(model)) return 128_000;
+  if (/gpt-4-turbo|gpt-4-1106|gpt-4-0125/.test(model)) return 128_000;
+  if (/gpt-3\.5-turbo-16k|gpt-3\.5/.test(model)) return 16_384;
+  if (/deepseek-r1|deepseek-reasoner|deepseek-v3|deepseek-v4|deepseek-chat|deepseek/.test(model)) {
+    if (/r1|reasoner/.test(model)) return 128_000;
+    if (/v4|v3\.2|v3/.test(model)) return 128_000;
+    return 64_000;
+  }
+  if (/qwen3|qwen2\.5|qwen2|qwq|qwen/.test(model)) {
+    if (/1m|1000k/.test(model)) return 1_000_000;
+    if (/262k|256k|250k/.test(model)) return 262_144;
+    if (/128k|131k|131072/.test(model)) return 131_072;
+    if (/64k/.test(model)) return 65_536;
+    if (/32k/.test(model)) return 32_768;
+    if (/16k/.test(model)) return 16_384;
+    // Local/quantized Qwen often runs with 32k-128k depending on serve args.
+    // Prefer 128k for 3.x general chat unless a smaller tag is present.
+    if (/qwen3|qwq/.test(model)) return 131_072;
+    return 32_768;
+  }
+  if (/llama-3\.1|llama3\.1|llama-3\.2|llama3\.2|llama-3\.3|llama3\.3/.test(model)) return 128_000;
+  if (/llama-3|llama3/.test(model)) return 8_192;
+  if (/mistral-large|mistral-small|mistral-nemo|mixtral|codestral|mistral/.test(model)) {
+    if (/nemo|large/.test(model)) return 128_000;
+    return 32_768;
+  }
+  if (/command-r|command_r|cohere/.test(model)) return 128_000;
+  if (/yi-large|yi-1\.5|01-ai|yi-/.test(model)) return 32_768;
+  if (/glm-4|chatglm|zhipu/.test(model)) {
+    if (/long|128k|200k/.test(model)) return 128_000;
+    return 128_000;
+  }
+  if (/kimi|moonshot/.test(model)) {
+    if (/128k|200k|1m/.test(model)) return 128_000;
+    return 128_000;
+  }
+  if (/doubao|seed|volc/.test(model)) return 128_000;
+  if (/phi-4|phi-3/.test(model)) return 16_384;
+  if (/gemma-2|gemma2|gemma-3|gemma3/.test(model)) return 8_192;
+
+  return fallback;
+}
+
+
+function getEffectiveContextWindow(settings: ProviderConfig, modelName?: string) {
+  const model = (modelName ?? settings.model ?? "").trim() || settings.model;
+  const saved = typeof settings.contextWindow === "number" && Number.isFinite(settings.contextWindow) && settings.contextWindow > 0
+    ? Math.floor(settings.contextWindow)
+    : undefined;
+  if (settings.contextWindowManual && saved !== undefined) return saved;
+  if (saved !== undefined && (!modelName || modelName === settings.model)) return saved;
+  return inferContextWindow(model || settings.model);
+}
+
+function withInferredContextWindow(
+  config: Pick<ProviderConfig, "model" | "contextWindow"> & Partial<ProviderConfig> & {
+    contextWindowManual?: boolean;
+  },
+  previousModel?: string,
+  options?: { forceInfer?: boolean },
+) {
+  const inferred = inferContextWindow(config.model);
+  const current = typeof config.contextWindow === "number" && Number.isFinite(config.contextWindow) && config.contextWindow > 0
+    ? Math.floor(config.contextWindow)
+    : undefined;
+  const manual = config.contextWindowManual === true;
+
+  // Explicit force only wins when the user has not locked a manual window.
+  if (options?.forceInfer && !manual) return inferred;
+  if (manual && current !== undefined) return current;
+  if (current === undefined) return inferred;
+
+  // Non-manual value: if model changed, refresh to the new model default.
+  if (previousModel && previousModel !== config.model) return inferred;
+  return current;
+}
 
 const LEGACY_PLACEHOLDER_MODELS = new Set(["local-model"]);
 
@@ -207,10 +331,32 @@ function parseSettings(value: string | null): ProviderConfig {
       limitOutputTokens: typeof parsed.limitOutputTokens === "boolean"
         ? parsed.limitOutputTokens
         : DEFAULT_SETTINGS.limitOutputTokens,
-      contextWindow: typeof parsed.contextWindow === "number" && Number.isFinite(parsed.contextWindow) && parsed.contextWindow > 0
-        ? Math.floor(parsed.contextWindow)
-        : DEFAULT_SETTINGS.contextWindow,
+      contextWindowManual: typeof (parsed as { contextWindowManual?: unknown }).contextWindowManual === "boolean"
+        ? Boolean((parsed as { contextWindowManual?: boolean }).contextWindowManual)
+        : false,
+      contextWindow: (() => {
+        const modelName = typeof parsed.model === "string" ? parsed.model : DEFAULT_SETTINGS.model;
+        const saved = typeof parsed.contextWindow === "number" && Number.isFinite(parsed.contextWindow) && parsed.contextWindow > 0
+          ? Math.floor(parsed.contextWindow)
+          : undefined;
+        const manual = typeof (parsed as { contextWindowManual?: unknown }).contextWindowManual === "boolean"
+          ? Boolean((parsed as { contextWindowManual?: boolean }).contextWindowManual)
+          : false;
+        if (manual && saved !== undefined) return saved;
+        if (saved === undefined) return inferContextWindow(modelName);
+        // Legacy profiles without the manual flag: keep non-default values as manual-like overrides.
+        return saved;
+      })(),
     };
+    // If legacy profile has a non-inferred window and no flag, treat it as manual.
+    if (!normalized.contextWindowManual) {
+      const inferred = inferContextWindow(normalized.model);
+      if (normalized.contextWindow !== inferred && normalized.contextWindow !== DEFAULT_SETTINGS.contextWindow) {
+        normalized.contextWindowManual = true;
+      } else if (normalized.contextWindow === DEFAULT_SETTINGS.contextWindow) {
+        normalized.contextWindow = inferred;
+      }
+    }
     return normalized;
   } catch {
     return DEFAULT_SETTINGS;
@@ -308,6 +454,7 @@ function pickApiConnectionConfig(settings: ProviderConfig): ApiConnectionConfig 
     temperature: settings.temperature,
     maxTokens: settings.maxTokens,
     contextWindow: settings.contextWindow,
+    contextWindowManual: settings.contextWindowManual,
     limitOutputTokens: settings.limitOutputTokens,
     stream: settings.stream,
     anthropicVersion: settings.anthropicVersion,
@@ -382,7 +529,24 @@ function normalizeApiConnectionConfig(
     models: normalizeModelList(candidate.models, stringValue(candidate.model, fallback.model)),
     temperature: finiteNumber(candidate.temperature, fallback.temperature),
     maxTokens: finiteNumber(candidate.maxTokens, fallback.maxTokens),
-    contextWindow: Math.max(1024, finiteNumber(candidate.contextWindow, fallback.contextWindow || 128000)),
+    contextWindowManual: typeof candidate.contextWindowManual === "boolean"
+      ? candidate.contextWindowManual
+      : Boolean(fallback.contextWindowManual),
+    contextWindow: Math.max(
+      1024,
+      (() => {
+        const modelName = stringValue(candidate.model, fallback.model);
+        const saved = finiteNumber(candidate.contextWindow, 0);
+        const manual = typeof candidate.contextWindowManual === "boolean"
+          ? candidate.contextWindowManual
+          : Boolean(fallback.contextWindowManual);
+        if (manual && saved >= 1024) return Math.floor(saved);
+        if (saved >= 1024) return Math.floor(saved);
+        const fallbackSaved = finiteNumber(fallback.contextWindow, 0);
+        if (fallbackSaved >= 1024) return Math.floor(fallbackSaved);
+        return inferContextWindow(modelName);
+      })(),
+    ),
     limitOutputTokens: typeof candidate.limitOutputTokens === "boolean"
       ? candidate.limitOutputTokens
       : false,
@@ -1376,7 +1540,7 @@ function SideChat({ open, setOpen, pendingQuote, contextText, settings, reasonin
       <div className="min-h-0 min-w-0 flex-1 overflow-hidden">
         <AssistantRuntimeProvider runtime={runtime}>
           <Thread
-            contextWindow={settings.contextWindow}
+            contextWindow={getEffectiveContextWindow(settings, sideModel.trim() || settings.model)}
             components={{ Welcome: SideWelcome }}
             enableSelectionToolbar
             composerExtras={<WebSearchToggle />}
@@ -1462,10 +1626,21 @@ function SettingsSidePanel({
     }
     const models = normalizeModelList(draft.models, draft.model);
     const existing = models.find((item) => item.toLowerCase() === model.toLowerCase());
+    const nextModel = existing ?? model;
     setDraft((previous) => ({
       ...previous,
-      model: existing ?? model,
+      model: nextModel,
       models: existing ? models : [...models, model],
+      contextWindow: withInferredContextWindow(
+        {
+          model: nextModel,
+          contextWindow: previous.contextWindow,
+          contextWindowManual: previous.contextWindowManual,
+        },
+        previous.model,
+        { forceInfer: nextModel !== previous.model && previous.contextWindowManual !== true },
+      ),
+      contextWindowManual: previous.contextWindowManual,
     }));
     setNewModelName("");
     setFormError(existing ? "该模型已经存在，已切换为当前模型" : null);
@@ -1481,11 +1656,24 @@ function SettingsSidePanel({
       setFormError("该模型已经在已管理模型中");
       return;
     }
-    setDraft((previous) => ({
-      ...previous,
-      model: previous.model || normalized,
-      models: [...normalizeModelList(previous.models, previous.model), normalized],
-    }));
+    setDraft((previous) => {
+      const nextModel = previous.model || normalized;
+      return {
+        ...previous,
+        model: nextModel,
+        models: [...normalizeModelList(previous.models, previous.model), normalized],
+        contextWindow: withInferredContextWindow(
+          {
+            model: nextModel,
+            contextWindow: previous.contextWindow,
+            contextWindowManual: previous.contextWindowManual,
+          },
+          previous.model,
+          { forceInfer: nextModel !== previous.model && previous.contextWindowManual !== true },
+        ),
+        contextWindowManual: previous.contextWindowManual,
+      };
+    });
     setFormError(null);
   };
 
@@ -1539,7 +1727,20 @@ function SettingsSidePanel({
   };
 
   const selectModel = (model: string) => {
-    setDraft((previous) => ({ ...previous, model }));
+    setDraft((previous) => ({
+      ...previous,
+      model,
+      contextWindow: withInferredContextWindow(
+        {
+          model,
+          contextWindow: previous.contextWindow,
+          contextWindowManual: previous.contextWindowManual,
+        },
+        previous.model,
+        { forceInfer: model !== previous.model && previous.contextWindowManual !== true },
+      ),
+      contextWindowManual: previous.contextWindowManual,
+    }));
     setFormError(null);
   };
 
@@ -1566,11 +1767,16 @@ function SettingsSidePanel({
       throw new Error("启用输出限制时，最大输出 tokens 必须大于 0");
     }
     safeJsonHeaders(draft.headersJson);
+    if (!Number.isFinite(draft.contextWindow) || draft.contextWindow < 1024) {
+      throw new Error("上下文窗口至少需要 1024 tokens");
+    }
     return {
       ...draft,
       baseUrl: draft.baseUrl.trim().replace(/\/+$/, ""),
       model: draft.model.trim(),
       models,
+      contextWindow: Math.floor(Number(draft.contextWindow)),
+      contextWindowManual: draft.contextWindowManual === true,
     };
   };
 
@@ -2110,11 +2316,26 @@ function SettingsSidePanel({
                 onChange={(event) => setDraft((previous) => ({
                   ...previous,
                   contextWindow: Number(event.target.value),
+                  contextWindowManual: true,
                 }))}
                 aria-label="上下文窗口 tokens"
               />
               <span className="text-[11px] font-normal leading-5 text-slate-400">
-                用于显示上下文占用；不会自动截断消息。可按模型实际窗口填写，例如 32k / 128k。
+                切换模型时会自动推断；手动填写后点底部“保存设置”才会生效。仅用于显示占用，不会截断消息。
+              </span>
+              <button
+                type="button"
+                className="mt-1 text-left text-[11px] font-medium text-blue-600 hover:text-blue-700"
+                onClick={() => setDraft((previous) => ({
+                  ...previous,
+                  contextWindow: inferContextWindow(previous.model),
+                  contextWindowManual: false,
+                }))}
+              >
+                按当前模型重新推断：{inferContextWindow(draft.model).toLocaleString()} tokens
+              </button>
+              <span className="mt-1 block text-[11px] leading-5 text-slate-400">
+                当前：{draft.contextWindowManual ? "手动覆盖" : "自动推断"} · 保存后生效
               </span>
             </label>
           </div>
@@ -2260,7 +2481,7 @@ function MainApp() {
     initialApiProfileStore(DEFAULT_SETTINGS),
   );
   const [sideMode, setSideMode] = useState<SideMode>(null);
-  const [historyOpen, setHistoryOpen] = useState(true);
+  const [historyOpen, setHistoryOpen] = useState(false);
   const [workspaceMode, setWorkspaceMode] = useState(false);
   const [codeAgentEnabled, setCodeAgentEnabled] = useState(false);
   const [openCodeLocation, setOpenCodeLocation] = useState<CodeLocation | null>(null);
@@ -2453,12 +2674,38 @@ function MainApp() {
   const apiProfileOptions = useMemo(() => getApiProfileOptions(profileStore), [profileStore]);
   const setMainModel = (model: string) => {
     const models = normalizeModelList(settings.models, model);
-    const next = { ...settings, model, models };
+    const contextWindow = withInferredContextWindow(
+      {
+        model,
+        contextWindow: settings.contextWindow,
+        contextWindowManual: settings.contextWindowManual,
+      },
+      settings.model,
+      // Keep manual overrides; otherwise refresh for the new model.
+      { forceInfer: !settings.contextWindowManual },
+    );
+    const next = {
+      ...settings,
+      model,
+      models,
+      contextWindow,
+      // Keep the manual flag as-is so user overrides survive model switches.
+      contextWindowManual: settings.contextWindowManual,
+    };
     const nextStore: ApiProfileStore = {
       ...profileStore,
       profiles: profileStore.profiles.map((profile) =>
         profile.id === profileStore.activeId
-          ? { ...profile, config: { ...profile.config, model, models } }
+          ? {
+              ...profile,
+              config: {
+                ...profile.config,
+                model,
+                models,
+                contextWindow,
+                contextWindowManual: settings.contextWindowManual,
+              },
+            }
           : profile,
       ),
     };
@@ -2675,7 +2922,7 @@ function MainApp() {
                 openRequest={openCodeLocation}
                 chat={
                   <Thread
-                    contextWindow={settings.contextWindow}
+                    contextWindow={getEffectiveContextWindow(settings)}
                     onAskSide={askInSide}
                     onOpenCode={setOpenCodeLocation}
                     components={{ Welcome: EmptyThread }}
@@ -2704,6 +2951,7 @@ function MainApp() {
               />
             ) : (
               <Thread
+                contextWindow={getEffectiveContextWindow(settings)}
                 onAskSide={askInSide}
                 components={{ Welcome: EmptyThread }}
                 composerExtras={<WebSearchToggle />}

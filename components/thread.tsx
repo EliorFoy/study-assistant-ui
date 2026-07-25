@@ -22,6 +22,12 @@ import {
 } from "@/components/tool-group";
 import { TooltipIconButton } from "@/components/tooltip-icon-button";
 import { Button } from "@/components/ui/button";
+import {
+  Tooltip,
+  TooltipContent,
+  TooltipProvider,
+  TooltipTrigger,
+} from "@/components/ui/tooltip";
 import type { CodeLocation } from "@/components/editor/code-workbench";
 import { ScrollBar } from "@/components/ui/scroll-area";
 import { cn } from "@/lib/utils";
@@ -527,120 +533,303 @@ type TokenUsageView = {
   cachedInputTokens?: number;
 };
 
+
 function estimateTokensFromText(text: string) {
-  // Lightweight heuristic for providers that do not return usage.
-  // CJK tends to use more tokens than latin, so weight those chars higher.
+  if (!text) return 0;
+  // Lightweight heuristic for mixed Chinese/English context size.
+  // CJK usually maps closer to 1 token / 1-2 chars; latin closer to 1 token / 4 chars.
   let units = 0;
   for (const char of text) {
-    units += /[\u3400-\u9fff]/.test(char) ? 1.2 : 0.25;
+    if (/[\u3400-\u9fff\u3040-\u30ff\uac00-\ud7af]/.test(char)) {
+      units += 0.9;
+    } else if (/\s/.test(char)) {
+      units += 0.15;
+    } else {
+      units += 0.28;
+    }
   }
   return Math.max(0, Math.ceil(units));
 }
 
 function formatTokenCount(value?: number) {
   if (value === undefined || !Number.isFinite(value)) return "—";
-  if (value >= 1_000_000) return `${(value / 1_000_000).toFixed(1)}M`;
-  if (value >= 10_000) return `${Math.round(value / 1000)}k`;
-  if (value >= 1000) return `${(value / 1000).toFixed(1)}k`;
-  return String(Math.round(value));
+  const n = Math.max(0, Math.round(value));
+  if (n >= 1_000_000) {
+    const m = n / 1_000_000;
+    return `${Number.isInteger(m) ? m.toFixed(0) : m.toFixed(1)}M`;
+  }
+  if (n >= 1000) {
+    const k = n / 1000;
+    // Prefer clean 128k over 128.0k
+    return `${Number.isInteger(k) ? k.toFixed(0) : k.toFixed(1)}k`;
+  }
+  return String(n);
 }
 
-function ContextUsageMeter({
-  usage,
+function formatUsageFraction(used?: number, total?: number) {
+  if (used === undefined) return "—";
+  if (total === undefined || total <= 0) return formatTokenCount(used);
+  return `${formatTokenCount(used)}/${formatTokenCount(total)}`;
+}
+
+function formatUsagePercent(used?: number, total?: number) {
+  if (used === undefined || total === undefined || total <= 0) return undefined;
+  return Math.min(999, Math.max(0, Math.round((used / total) * 100)));
+}
+
+function resolveContextWindow(value?: number, fallback = 128_000) {
+  if (typeof value === "number" && Number.isFinite(value) && value >= 1024) {
+    return Math.floor(value);
+  }
+  return fallback;
+}
+
+function extractPartText(part: unknown): string {
+  if (!part || typeof part !== "object") return "";
+  const candidate = part as {
+    type?: string;
+    text?: string;
+    argsText?: string;
+    result?: unknown;
+  };
+  if ((candidate.type === "text" || candidate.type === "reasoning") && typeof candidate.text === "string") {
+    return candidate.text;
+  }
+  if (candidate.type === "tool-call") {
+    const chunks: string[] = [];
+    if (typeof candidate.argsText === "string") chunks.push(candidate.argsText);
+    if (candidate.result !== undefined) {
+      try {
+        chunks.push(JSON.stringify(candidate.result));
+      } catch {
+        chunks.push(String(candidate.result));
+      }
+    }
+    return chunks.join("\n");
+  }
+  return "";
+}
+
+function ContextUsageRing({
+  used,
   contextWindow,
-  estimated,
-  compact = false,
+  size = 16,
+  className,
 }: {
-  usage?: TokenUsageView;
+  used?: number;
   contextWindow?: number;
-  estimated?: boolean;
-  compact?: boolean;
+  size?: number;
+  className?: string;
 }) {
-  const used = usage?.inputTokens
-    ?? usage?.totalTokens
-    ?? ((usage?.outputTokens !== undefined && usage?.inputTokens === undefined)
-      ? usage.outputTokens
-      : undefined);
-  if (used === undefined) return null;
-  const windowSize = contextWindow && contextWindow > 0 ? contextWindow : undefined;
-  const ratio = windowSize ? Math.min(1, used / windowSize) : undefined;
-  const percent = ratio !== undefined ? Math.round(ratio * 100) : undefined;
-  const tone = ratio === undefined
-    ? "text-slate-500"
-    : ratio >= 0.9
-      ? "text-red-600"
-      : ratio >= 0.75
-        ? "text-amber-600"
-        : "text-slate-500";
-  const bar = ratio === undefined
-    ? "bg-slate-300"
-    : ratio >= 0.9
-      ? "bg-red-500"
-      : ratio >= 0.75
-        ? "bg-amber-500"
-        : "bg-blue-500";
+  if (used === undefined || !Number.isFinite(used)) return null;
+
+  const windowSize = resolveContextWindow(contextWindow);
+  // Draw the true proportion. Do not force a minimum arc, otherwise low usage
+  // (e.g. 1%) looks artificially large.
+  const ratio = Math.min(1, Math.max(0, used / windowSize));
+  const stroke = size >= 20 ? 2 : size >= 16 ? 1.8 : 1.6;
+  const radius = (size - stroke) / 2;
+  const circumference = 2 * Math.PI * radius;
+  const dashOffset = circumference * (1 - ratio);
+  const progressColor = ratio >= 0.9
+    ? "#ef4444"
+    : ratio >= 0.75
+      ? "#f59e0b"
+      : "#3b82f6";
+  const trackColor = ratio >= 0.9
+    ? "#fecaca"
+    : ratio >= 0.75
+      ? "#fde68a"
+      : "#e2e8f0";
 
   return (
     <div
-      className={cn(
-        "flex items-center gap-2 text-[11px] tabular-nums",
-        tone,
-        compact ? "min-w-0" : "w-full",
-      )}
-      title={
-        [
-          usage?.inputTokens !== undefined ? `输入 ${usage.inputTokens}` : null,
-          usage?.outputTokens !== undefined ? `输出 ${usage.outputTokens}` : null,
-          usage?.reasoningTokens !== undefined ? `思考 ${usage.reasoningTokens}` : null,
-          usage?.cachedInputTokens !== undefined ? `缓存 ${usage.cachedInputTokens}` : null,
-          usage?.totalTokens !== undefined ? `合计 ${usage.totalTokens}` : null,
-          estimated ? "估算值（上游未返回 usage）" : "来自上游 usage",
-        ].filter(Boolean).join(" · ")
-      }
+      className={cn("relative inline-flex items-center justify-center", className)}
+      style={{ width: size, height: size }}
+      aria-hidden="true"
     >
-      {windowSize ? (
-        <div className="h-1.5 w-16 overflow-hidden rounded-full bg-slate-200/90">
-          <div className={cn("h-full rounded-full transition-all", bar)} style={{ width: `${Math.max(4, (percent ?? 0))}%` }} />
+      <svg
+        width={size}
+        height={size}
+        viewBox={`0 0 ${size} ${size}`}
+        className="-rotate-90"
+      >
+        <circle
+          cx={size / 2}
+          cy={size / 2}
+          r={radius}
+          fill="none"
+          stroke={trackColor}
+          strokeWidth={stroke}
+        />
+        <circle
+          cx={size / 2}
+          cy={size / 2}
+          r={radius}
+          fill="none"
+          stroke={progressColor}
+          strokeWidth={stroke}
+          strokeLinecap={ratio > 0.02 ? "round" : "butt"}
+          strokeDasharray={circumference}
+          strokeDashoffset={dashOffset}
+          className="transition-[stroke-dashoffset] duration-300"
+        />
+      </svg>
+    </div>
+  );
+}
+
+
+function ContextUsageTooltipBody({
+  used,
+  contextWindow,
+  estimated,
+  lastUsage,
+  mode,
+}: {
+  used?: number;
+  contextWindow?: number;
+  estimated?: boolean;
+  lastUsage?: TokenUsageView;
+  mode: "context" | "message";
+}) {
+  const windowSize = resolveContextWindow(contextWindow);
+  const percent = formatUsagePercent(used, windowSize);
+  const rows: Array<{ label: string; value: string; emphasize?: boolean }> = [];
+
+  rows.push({
+    label: mode === "context"
+      ? (estimated ? "当前上下文（估）" : "当前上下文")
+      : "本轮上下文",
+    value: formatTokenCount(used),
+    emphasize: true,
+  });
+
+  rows.push({
+    label: "总窗口",
+    value: formatTokenCount(windowSize),
+    emphasize: true,
+  });
+
+  rows.push({
+    label: "占用比例",
+    value: percent !== undefined ? `${percent}%` : "—",
+    emphasize: true,
+  });
+
+  if (mode === "message" && lastUsage) {
+    if (lastUsage.inputTokens !== undefined) {
+      rows.push({ label: "本轮输入", value: formatTokenCount(lastUsage.inputTokens) });
+    }
+    if (lastUsage.outputTokens !== undefined) {
+      rows.push({ label: "本轮输出", value: formatTokenCount(lastUsage.outputTokens) });
+    }
+    if (lastUsage.reasoningTokens !== undefined) {
+      rows.push({ label: "思考", value: formatTokenCount(lastUsage.reasoningTokens) });
+    }
+    if (lastUsage.cachedInputTokens !== undefined) {
+      rows.push({ label: "缓存", value: formatTokenCount(lastUsage.cachedInputTokens) });
+    }
+    if (lastUsage.totalTokens !== undefined) {
+      rows.push({ label: "本轮合计", value: formatTokenCount(lastUsage.totalTokens) });
+    }
+  }
+
+  if (mode === "context" && lastUsage) {
+    if (lastUsage.inputTokens !== undefined) {
+      rows.push({ label: "上次请求输入", value: formatTokenCount(lastUsage.inputTokens) });
+    }
+    if (lastUsage.outputTokens !== undefined) {
+      rows.push({ label: "上次请求输出", value: formatTokenCount(lastUsage.outputTokens) });
+    }
+  }
+
+  return (
+    <div className="w-[14rem] overflow-hidden rounded-xl border border-slate-200/90 bg-white text-left shadow-[0_12px_30px_-18px_rgba(15,23,42,0.45)]">
+      <div className="border-b border-slate-100 px-3 py-2">
+        <div className="text-[11px] font-semibold tracking-wide text-slate-700">
+          {mode === "context" ? "上下文占用" : "本轮 token"}
         </div>
-      ) : null}
-      <span className="whitespace-nowrap">
-        {formatTokenCount(used)}
-        {windowSize ? ` / ${formatTokenCount(windowSize)}` : ""}
-        {percent !== undefined ? ` · ${percent}%` : ""}
-        {estimated ? " · 估" : ""}
-      </span>
+        <div className="mt-0.5 text-[10px] leading-4 text-slate-400">
+          {mode === "context"
+            ? "按当前会话消息 + 输入框内容估算"
+            : "来自该条回复的上游 usage"}
+        </div>
+        <div className="mt-2 flex items-end justify-between gap-2">
+          <div className="text-sm font-semibold tabular-nums text-slate-800">
+            {formatUsageFraction(used, windowSize)}
+          </div>
+          <div className="text-[11px] font-medium tabular-nums text-slate-500">
+            {percent !== undefined ? `${percent}%` : "—"}
+          </div>
+        </div>
+      </div>
+      <div className="space-y-1.5 px-3 py-2.5">
+        {rows.map((row) => (
+          <div key={row.label} className="flex items-center justify-between gap-3 text-[11px]">
+            <span className="text-slate-500">{row.label}</span>
+            <span className={cn(
+              "tabular-nums",
+              row.emphasize ? "font-semibold text-slate-800" : "font-medium text-slate-700",
+            )}>
+              {row.value}
+            </span>
+          </div>
+        ))}
+      </div>
     </div>
   );
 }
 
 const ThreadContextUsage: FC = () => {
   const { contextWindow } = useContext(ThreadComponentsContext);
-  const reported = useThreadTokenUsage();
-  const estimate = useAuiState((s) => {
-    const text = s.thread.messages
+  const lastUsage = useThreadTokenUsage();
+  const used = useAuiState((s) => {
+    const historyText = s.thread.messages
       .flatMap((message) => Array.from((message.content ?? []) as readonly unknown[]))
-      .map((part) => {
-        if (!part || typeof part !== "object") return "";
-        const candidate = part as { type?: string; text?: string };
-        return candidate.type === "text" && typeof candidate.text === "string"
-          ? candidate.text
-          : "";
-      })
+      .map(extractPartText)
+      .filter(Boolean)
       .join("\n");
-    return estimateTokensFromText(text);
+    const draft = typeof s.composer.text === "string" ? s.composer.text : "";
+    const quote = typeof s.composer.quote?.text === "string" ? s.composer.quote.text : "";
+    return estimateTokensFromText([historyText, draft, quote].filter(Boolean).join("\n"));
   });
-  const usage = reported ?? { inputTokens: estimate, totalTokens: estimate };
-  const estimated = !reported;
-  if (!usage.inputTokens && !usage.totalTokens && !usage.outputTokens) return null;
+
+  if (!used && !lastUsage) return null;
+
+  const windowSize = resolveContextWindow(contextWindow);
+  const percent = formatUsagePercent(used, windowSize);
+
   return (
-    <div className="flex items-center justify-between gap-3 px-1 pb-1">
-      <span className="text-[11px] text-slate-400">上下文窗口</span>
-      <ContextUsageMeter
-        usage={usage}
-        contextWindow={contextWindow}
-        estimated={estimated}
-      />
-    </div>
+    <TooltipProvider delay={200}>
+      <Tooltip>
+        <TooltipTrigger
+          render={
+            <button
+              type="button"
+              className="inline-flex size-7 items-center justify-center rounded-full text-slate-500 transition-colors hover:bg-slate-100 hover:text-slate-700 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-blue-200"
+              aria-label={`上下文占用约 ${formatTokenCount(used)} / ${formatTokenCount(windowSize)}${percent !== undefined ? `，${percent}%` : ""}`}
+            />
+          }
+        >
+          <ContextUsageRing used={used} contextWindow={windowSize} size={16} />
+        </TooltipTrigger>
+        <TooltipContent
+          side="top"
+          sideOffset={8}
+          hideArrow
+          className="max-w-none border-0 bg-transparent p-0 text-slate-700 shadow-none"
+        >
+          <ContextUsageTooltipBody
+            used={used}
+            contextWindow={windowSize}
+            estimated
+            lastUsage={lastUsage}
+            mode="context"
+          />
+        </TooltipContent>
+      </Tooltip>
+    </TooltipProvider>
   );
 };
 
@@ -656,9 +845,43 @@ const MessageTokenUsage: FC = () => {
       ?? metadata.steps?.find((step) => step.usage)?.usage;
   });
   if (!usage) return null;
+
+  // Message footer represents this reply's request context when available.
+  const used = usage.inputTokens ?? usage.totalTokens;
+  if (used === undefined) return null;
+  const windowSize = resolveContextWindow(contextWindow);
+  const percent = formatUsagePercent(used, windowSize);
+
   return (
     <div className="ms-1 flex items-center">
-      <ContextUsageMeter usage={usage} contextWindow={contextWindow} compact />
+      <TooltipProvider delay={200}>
+        <Tooltip>
+          <TooltipTrigger
+            render={
+              <button
+                type="button"
+                className="inline-flex size-6 items-center justify-center rounded-full text-slate-400 transition-colors hover:bg-slate-100 hover:text-slate-600 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-blue-200"
+                aria-label={`本轮上下文 ${formatTokenCount(used)} / ${formatTokenCount(windowSize)}${percent !== undefined ? `，${percent}%` : ""}`}
+              />
+            }
+          >
+            <ContextUsageRing used={used} contextWindow={windowSize} size={14} />
+          </TooltipTrigger>
+          <TooltipContent
+            side="top"
+            sideOffset={8}
+            hideArrow
+            className="max-w-none border-0 bg-transparent p-0 text-slate-700 shadow-none"
+          >
+            <ContextUsageTooltipBody
+              used={used}
+              contextWindow={windowSize}
+              lastUsage={usage}
+              mode="message"
+            />
+          </TooltipContent>
+        </Tooltip>
+      </TooltipProvider>
     </div>
   );
 };
@@ -676,7 +899,6 @@ const Composer: FC = () => {
       >
         <ComposerQuoteCard />
         <ComposerAttachments />
-        <ThreadContextUsage />
         <ComposerPrimitive.Input
           placeholder="输入你的学习问题…"
           className="aui-composer-input caret-blue-600 placeholder:text-slate-400 max-h-40 min-h-11 w-full resize-none bg-transparent px-2.5 py-1.5 text-[15px] leading-6 text-slate-800 outline-none sm:text-base"
@@ -699,6 +921,7 @@ const ComposerAction: FC = () => {
       <ComposerAddAttachment />
       <div className="flex min-w-0 items-center gap-1.5">
         {composerExtras && <div className="flex min-w-0 items-center">{composerExtras}</div>}
+        <ThreadContextUsage />
         {modelSelector && <div className="me-1 flex min-w-0 items-center">{modelSelector}</div>}
         <AuiIf condition={(s) => s.thread.capabilities.dictation}>
           <AuiIf condition={(s) => s.composer.dictation == null}>
